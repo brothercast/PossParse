@@ -183,11 +183,17 @@ function toggleEditModeUI(cosCard, editing) {
         if (contentDisplay) contentDisplay.style.display = 'none';
         if (editPanel) editPanel.style.display = 'block';
         if (metaBar) metaBar.style.display = 'none';
+        
+        // Add NRDL Workshop active state
+        cosCard.classList.add('nrdl-workshop-active');
     } else {
         if (contentDisplay) contentDisplay.style.display = '';
         if (editPanel) editPanel.style.display = '';
         if (metaBar) metaBar.style.display = '';
         cosCard.dataset.editing = 'false';
+        
+        // Remove NRDL Workshop active state
+        cosCard.classList.remove('nrdl-workshop-active');
     }
 }
 

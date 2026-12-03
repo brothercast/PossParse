@@ -1,0 +1,197 @@
+/* Neural Responsive Design Language (NRDL) */
+
+/* 1. Breathing Animation */
+@keyframes neural-breathe {
+    0% {
+        transform: scale(1);
+        box-shadow: 0 0 10px rgba(255, 255, 255, 0.2);
+    }
+    50% {
+        transform: scale(1.02);
+        box-shadow: 0 0 25px rgba(255, 255, 255, 0.6);
+    }
+    100% {
+        transform: scale(1);
+        box-shadow: 0 0 10px rgba(255, 255, 255, 0.2);
+    }
+}
+
+/* 2. Fluid Background Animation */
+@keyframes neural-flow {
+    0% { background-position: 0% 50%; }
+    50% { background-position: 100% 50%; }
+    100% { background-position: 0% 50%; }
+}
+
+/* 3. CE Workshop Active State */
+.nrdl-workshop-active {
+    position: relative;
+    z-index: 100 !important;
+    animation: neural-breathe 4s infinite ease-in-out;
+    border: 2px solid transparent !important;
+    background-clip: padding-box, border-box;
+    background-origin: padding-box, border-box;
+    /* We'll use CSS variables to dynamically set the gradient colors based on phase */
+    background-image: 
+        linear-gradient(to right, #ffffff, #ffffff),
+        linear-gradient(270deg, var(--row-phase-color, #00bcd4), #ffffff, var(--row-phase-color, #00bcd4));
+    background-size: 100% 100%, 200% 200%;
+    animation: neural-flow 3s ease infinite, neural-breathe 4s infinite ease-in-out;
+    border-radius: 16px;
+    transition: all 0.5s cubic-bezier(0.25, 1, 0.5, 1);
+}
+
+.nrdl-workshop-active .cos-card-content {
+    background: rgba(255, 255, 255, 0.9) !important;
+}
+
+/* 4. Organic Pulse Indicator for "AI Thinking" */
+.nrdl-pulse-indicator {
+    display: inline-block;
+    width: 20px;
+    height: 20px;
+    background: linear-gradient(135deg, var(--row-phase-color, #00bcd4), #ff007f);
+    border-radius: 40% 60% 70% 30% / 40% 50% 60% 50%;
+    animation: spin-blob 4s linear infinite;
+    margin-right: 8px;
+    vertical-align: middle;
+}
+
+@keyframes spin-blob {
+    0% {
+        transform: rotate(0deg);
+        border-radius: 40% 60% 70% 30% / 40% 50% 60% 50%;
+    }
+    50% {
+        border-radius: 60% 40% 30% 70% / 50% 60% 40% 50%;
+    }
+    100% {
+        transform: rotate(360deg);
+        border-radius: 40% 60% 70% 30% / 40% 50% 60% 50%;
+    }
+}
+
+/* NRDL Styles for input.html Console Housing */
+.nrdl-input-console {
+    position: relative;
+    border-radius: 24px;
+    box-shadow: 0 25px 50px -12px rgba(0,0,0,0.15);
+    transition: all 0.5s cubic-bezier(0.25, 1, 0.5, 1);
+    background-color: rgba(255, 255, 255, 0.95);
+    overflow: hidden;
+}
+
+/* Background Power Source (The Plus Intersection) */
+.nrdl-console-power {
+    position: absolute;
+    /* Oversize significantly to allow for panning across the entire console */
+    top: -50%; left: -50%; right: -50%; bottom: -50%;
+    /* Super vibrant color bands that cross at 90 degrees to form a plus */
+    background-image: 
+        linear-gradient(135deg, transparent 40%, rgba(255,0,127,1) 48%, rgba(0,188,212,1) 52%, transparent 60%),
+        linear-gradient(225deg, transparent 40%, rgba(138,43,226,1) 48%, rgba(255,193,7,1) 52%, transparent 60%);
+    background-size: 100% 100%, 100% 100%;
+    z-index: 0;
+    /* This animation shifts the bands diagonally so they slide past each other exactly like the dot-grid */
+    animation: giant-plus-intersect 15s linear infinite;
+    opacity: 0.15;
+    filter: blur(40px);
+    mix-blend-mode: multiply;
+    transition: opacity 0.5s ease;
+}
+
+/* Speed up and intensify when typing */
+.nrdl-input-console:focus-within .nrdl-console-power {
+    opacity: 0.5;
+    animation-duration: 8s;
+}
+
+@keyframes giant-plus-intersect {
+    0% { background-position: 0% 0%, 100% 100%; }
+    100% { background-position: 100% 100%, 0% 0%; }
+}
+
+/* Background Dot Grid */
+.nrdl-console-grid {
+    position: absolute;
+    top: 0; left: 0; right: 0; bottom: 0;
+    background-image: 
+        radial-gradient(rgba(0,188,212,0.6) 1.5px, transparent 1.5px),
+        radial-gradient(rgba(138,43,226,0.6) 1.5px, transparent 1.5px);
+    background-size: 30px 30px, 40px 40px;
+    background-position: 0 0, 15px 15px;
+    z-index: 0;
+    animation: converge-grid 20s linear infinite;
+    pointer-events: none;
+    opacity: 0.15;
+    transition: opacity 0.5s ease;
+}
+
+.nrdl-input-console:focus-within .nrdl-console-grid {
+    opacity: 0.5;
+}
+
+.nrdl-input-field {
+    border: 2px solid transparent !important;
+    background: rgba(255, 255, 255, 0.5) !important;
+    backdrop-filter: blur(10px);
+    transition: all 0.3s ease;
+}
+
+.nrdl-input-field:focus {
+    background: rgba(255, 255, 255, 0.9) !important;
+    outline: none !important;
+    box-shadow: 0 0 15px rgba(0, 188, 212, 0.3) !important;
+}
+
+/* Organic Launch Button */
+.nrdl-btn-launch {
+    position: relative;
+    overflow: hidden;
+    background: linear-gradient(135deg, #00bcd4, #6366f1);
+    color: white !important;
+    border: none;
+    border-radius: 50px;
+    padding: 15px 30px;
+    font-weight: bold;
+    letter-spacing: 1px;
+    transition: all 0.3s ease;
+    z-index: 1;
+}
+
+.nrdl-btn-launch::after {
+    content: '';
+    position: absolute;
+    top: 0; left: 0; width: 100%; height: 100%;
+    background: linear-gradient(135deg, #ff007f, #8a2be2);
+    opacity: 0;
+    transition: opacity 0.5s ease;
+    z-index: -1;
+}
+
+.nrdl-btn-launch:hover::after {
+    opacity: 1;
+}
+
+.nrdl-btn-launch:hover {
+    transform: scale(1.05);
+    box-shadow: 0 10px 20px rgba(99, 102, 241, 0.4);
+}
+
+/* Upgraded Spinner Overlay (Light Blur) */
+.loading-spinner-overlay {
+    background-color: rgba(255, 255, 255, 0.6) !important;
+    backdrop-filter: blur(8px);
+}
+
+/* Give the atom spinner itself a more vibrant glow */
+.la-ball-atom > div:nth-child(1) {
+    box-shadow: 0 0 20px #e91e63, inset 0 0 10px #ff007f;
+}
+.la-ball-atom > div:not(:nth-child(1)):before {
+    box-shadow: 0 0 15px currentColor;
+}
+.la-ball-atom > div:nth-child(5):before { 
+    background: #10b981 !important; 
+    color: #10b981;
+}

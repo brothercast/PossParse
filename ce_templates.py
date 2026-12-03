@@ -120,11 +120,12 @@ BASE_MODAL_TEMPLATE = """
                             <div class="ce-header-metadata text-white opacity-75 small">// {{ phase_name.upper().replace(' PHASE', '') }} PHASE <span class="mx-2">|</span> ID: {{ ceId.split('-')[0].upper() }}</div>
                         </div>
                         <div class="d-flex gap-2">
-                             <button class="btn btn-glass font-data d-none align-items-center gap-2" id="ce-integrity-badge" style="background: rgba(255,255,255,0.15);">
-                                <i class="fas fa-shield-alt"></i> <span class="integrity-label">INTEGRITY PENDING</span>
+                             <button class="btn font-data align-items-center gap-2 border shadow-sm btn-run-integrity hover-scale" id="ce-integrity-badge" style="background: rgba(255,255,255,0.15); border-color: rgba(255,255,255,0.4) !important; color: white; display: flex !important;" data-ce-id="{{ ceId }}">
+                                <i class="fas fa-shield-halved fa-beat-fade" style="--fa-animation-duration: 2s; --fa-beat-fade-opacity: 0.6; --fa-beat-fade-scale: 1.05;"></i> 
+                                <span class="integrity-label tracking-widest">RUN INTEGRITY SCAN</span>
                             </button>
                              <button class="btn btn-glass font-data d-none d-md-flex align-items-center gap-2 active" id="speculate-sidebar-toggle">
-                                <i class="fas fa-times"></i> ASSISTANT
+                                <i class="fas fa-times"></i> ADVOCATE
                             </button>
                             <div class="vr bg-white opacity-50 mx-2" style="height: 24px;"></div>
                             <button type="button" class="btn-close-custom" data-bs-dismiss="modal"><i class="fas fa-times"></i></button>
