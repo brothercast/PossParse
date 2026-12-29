@@ -162,3 +162,10 @@ venv.ps1
 sspec_prompt.ps1
 SSPEC_template.txt
 SSPEC_template_v1_20240319.txt
+
+# Generated per-SSOL illustrations (written at runtime by generate_image)
+static/images/generated_image_*.png
+static/images/ssol_image_*.png
+
+# Local SQLite database
+*.db
