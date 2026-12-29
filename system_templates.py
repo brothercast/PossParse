@@ -8,7 +8,7 @@ import datetime
 # ==============================================================================
 HORIZON_GAUGE_TEMPLATE = """
 <div class="card border-0 shadow-sm mb-4 overflow-visible system-node-card cursor-pointer group"
-     onclick="openSystemEditor('{{ id }}', 'HORIZON', '{{ value }}')"
+     onclick="openSystemEditor({{ id|tojson|forceescape }}, 'HORIZON', {{ value|tojson|forceescape }})"
      title="Click to Calibrate Horizon">
     
     <!-- Main Container: Forced Flex Row with Inline Overrides -->
@@ -94,7 +94,7 @@ SYSTEM_SIDEBAR_STACK_TEMPLATE = """
     <!-- SYSTEM PILL (Matches Goal Selection "Precision" Pills) -->
     <div class="system-pill-static"
          id="sys-pill-{{ param.type }}"
-         onclick="openSystemEditor('{{ param.id }}', '{{ param.type }}', '{{ param.value }}')"
+         onclick="openSystemEditor({{ param.id|tojson|forceescape }}, {{ param.type|tojson|forceescape }}, {{ param.value|tojson|forceescape }})"
          title="Calibrate {{ param.label }}">
         
         <!-- Icon -->

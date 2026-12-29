@@ -10,7 +10,7 @@ By mapping **System Physics** (Constraints, Budget, Scale, Horizon) into an acti
 ## 🧠 Core Features
 
 ### 1. Autonomous Speculation
-Leveraging **Google Gemini 1.5 Pro** and **Flash**, the system drafts complex narratives, extracts required prerequisites, and identifies stakeholders with a single click via our "Progressive Disclosure" UI.
+Using the **Google Gemini API**, the system drafts complex narratives, extracts required prerequisites, and identifies stakeholders with a single click via our "Progressive Disclosure" UI.
 
 ### 2. Bicameral Governance AI
 SSPEC Horizon introduces a groundbreaking dual-AI feedback loop to ensure your project logic doesn't collapse under its own weight:
@@ -30,7 +30,7 @@ Visualize the interconnected dependencies of your stakeholders, prerequisites, a
 - **Frontend:** HTML5, Vanilla JavaScript, CSS3 (Bespoke Glassmorphism & Micro-animations), Bootstrap 5, Vis.js
 - **Backend:** Python, Flask, SQLAlchemy
 - **AI Integration:** Google Gemini API (`google-genai`)
-- **Database:** PostgreSQL (with SQLite in-memory fallback for rapid prototyping)
+- **Database:** SQLite by default (no setup); PostgreSQL when `SQLALCHEMY_DATABASE_URI` is set
 - **Versioning:** Automated Git-Hash Tracking
 
 ---
@@ -52,11 +52,14 @@ pip install -r requirements.txt
 Create a `.env` file in the root directory:
 ```env
 GOOGLE_GEMINI_API=your_gemini_api_key_here
-GEMINI_MODEL_NAME=gemini-1.5-flash
-GEMINI_THINKING_MODEL_NAME=gemini-1.5-pro
-GEMINI_IMAGE_MODEL_NAME=imagen-3.0-generate-001
-SECRET_KEY=your_secret_flask_key
-USE_DATABASE=False # Set to True to use PostgreSQL
+# Use current model names from the Gemini API model list
+GEMINI_MODEL_NAME=
+GEMINI_THINKING_MODEL_NAME=
+GEMINI_IMAGE_MODEL_NAME=
+SECRET_KEY=a_long_random_string
+FLASK_DEBUG=1   # local development only; also enables the /debug sample-data route
+
+# Optional. Without it, data is kept in a local SQLite file (instance/sspec.db).
 # SQLALCHEMY_DATABASE_URI=postgresql://user:pass@localhost/sspec
 ```
 
@@ -65,6 +68,26 @@ USE_DATABASE=False # Set to True to use PostgreSQL
 python app.py
 ```
 *Access the application at `http://localhost:5000`.*
+
+A new database is created automatically on first run. To bring an existing
+PostgreSQL database up to date after pulling changes:
+```bash
+flask db upgrade
+```
+If that database has never been tracked by migrations (no `alembic_version`
+table), tell it where it stands first: `flask db stamp 4948e08e3637`.
+
+PDF export additionally needs the `wkhtmltopdf` program installed.
+
+Evidence files attached to a condition are stored in `instance/evidence`
+(set `SSPEC_EVIDENCE_DIR` to keep them elsewhere).
+
+**5. Run the Tests**
+```bash
+pip install pytest
+pytest tests
+```
+The tests use a temporary database and a stand-in for Gemini, so they need no API key.
 
 ---
 

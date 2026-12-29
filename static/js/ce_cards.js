@@ -1123,9 +1123,12 @@ function handleAdvocateAction(msgIdx) {
     } else if (msg.action.action === 'governance_align') {
         const updates = msg.action.updates || [];
         updates.forEach(upd => {
-            const existing = state.collections.criteria.find(c => c.id === upd.target_id);
-            if (existing) {
-                existing.data = upd.updated_data;
+            // The Advocate revises what a criterion requires; fields it did not
+            // mention are kept. 'Aligned' records that a person accepted the
+            // revision, not that the criterion has been met.
+            const existing = (state.collections.criteria || []).find(c => c.id === upd.target_id);
+            if (existing && upd.updated_data && typeof upd.updated_data === 'object') {
+                existing.data = { ...(existing.data || {}), ...upd.updated_data };
                 existing.status = 'Aligned';
             }
         });
@@ -1843,6 +1846,7 @@ function triggerAdvocateGovernance(btn) {
         body: JSON.stringify({ 
             ce_type: state.ceType, 
             context: 'governance', 
+            cos_text: state.modalElement?.querySelector('[data-cos-text]')?.textContent?.trim() || '',
             failing_criteria: failingCriteria,
             ssol_id: window.SSOL_ID || null 
         })
@@ -1870,9 +1874,10 @@ function triggerAdvocateGovernance(btn) {
                 actionExecuted: false
             });
         } else {
+            // The check did not run. Say so plainly: this is not a verdict.
             state.chatHistory.push({
                 role: 'advocate',
-                content: '⚠️ Governance analysis could not be completed.',
+                content: `⚠️ Governance analysis could not be completed. No verdict was reached.${data.error ? '\n\n' + data.error : ''}`,
                 timestamp: Date.now()
             });
         }

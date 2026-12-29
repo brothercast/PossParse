@@ -1,21 +1,33 @@
 // cos_table.js — SSPEC Horizon Phase Table (Card Layout v2)
 import { displayCEModal } from './ce_cards.js';
 import { showLoadingSpinner, hideLoadingSpinner } from './base_functions.js';
+import { initCosWorkbench, openCosWorkbench, statusMeta } from './cos_workbench.js';
+import { swapModals, withoutFade, setBusy, bindArrowKeys, buildMiniMap, pulseCard } from './workspace_nav.js';
 
 // --- Utility Functions ---
 
 const STATUS_CYCLE = ['Proposed', 'Active', 'Completed', 'Rejected'];
 
-function getBadgeColorVar(status) {
-    switch (status) {
-        case 'Proposed': return '#17a2b8';
-        case 'Active': return 'var(--warning)';
-        case 'In Progress': return 'var(--warning)';
-        case 'Completed': return 'var(--success)';
-        case 'Verified': return 'var(--success)';
-        case 'Rejected': return 'var(--danger)';
-        default: return '#94a3b8';
+function escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+// The card's status lives in data-status; the block shows its label
+// (Proposed = DRAFT, Active = VERIFIED, Completed = SOLIDIFIED).
+function statusBlockHtml(status) {
+    const meta = statusMeta(status);
+    return (meta.icon ? `<i class="fas ${meta.icon} me-1"></i> ` : '') + meta.label;
+}
+
+function setCardStatus(cosCard, status) {
+    cosCard.dataset.status = status;
+    const statusBlock = cosCard.querySelector('.status-block');
+    if (statusBlock) {
+        statusBlock.innerHTML = statusBlockHtml(status);
+        statusBlock.style.backgroundColor = statusMeta(status).color;
     }
+    const select = cosCard.querySelector('.status-edit-select');
+    if (select) select.value = status;
 }
 
 function handleApiResponse(response) {
@@ -36,14 +48,9 @@ function updatePhaseProgress(accordionItem) {
     const total = cards.length;
     let satisfied = 0;
 
+    // A condition counts toward the phase once it is recorded as true (Completed)
     cards.forEach(card => {
-        const statusBlock = card.querySelector('.status-block');
-        if (statusBlock) {
-            const status = statusBlock.textContent.trim().toUpperCase();
-            if (status === 'COMPLETED' || status === 'VERIFIED') {
-                satisfied++;
-            }
-        }
+        if (card.dataset.status === 'Completed') satisfied++;
     });
 
     // Update progress pill
@@ -102,12 +109,8 @@ function revertToOriginalValues(cosCard) {
     if (!cosCard.dataset.originalValues) return;
     const original = JSON.parse(cosCard.dataset.originalValues);
 
-    // Revert Status
-    const statusBlock = cosCard.querySelector('.status-block');
-    if (statusBlock) {
-        statusBlock.textContent = original.status;
-        statusBlock.style.backgroundColor = original.statusColor;
-    }
+    // Revert Status (the saved status is still in data-status)
+    setCardStatus(cosCard, cosCard.dataset.status || 'Proposed');
 
     // Revert Content
     const contentDisplay = cosCard.querySelector('.cos-content-display');
@@ -118,12 +121,14 @@ function revertToOriginalValues(cosCard) {
 
 function updateRowDisplay(cosCard, cosData) {
     // 1. Update Status Block
-    const statusBlock = cosCard.querySelector('.status-block');
-    if (statusBlock) {
-        const color = getBadgeColorVar(cosData.status);
-        statusBlock.textContent = cosData.status.toUpperCase();
-        statusBlock.style.backgroundColor = color;
+    setCardStatus(cosCard, cosData.status);
+    if (typeof cosData.is_holographic === 'boolean') {
+        cosCard.dataset.holographic = cosData.is_holographic ? 'true' : 'false';
     }
+    const accountableInput = cosCard.querySelector('.cos-accountable-party-edit');
+    if (accountableInput) accountableInput.value = cosData.accountable_party || '';
+    const dateInput = cosCard.querySelector('.cos-completion-date-edit');
+    if (dateInput) dateInput.value = cosData.completion_date || '';
 
     // 2. Update Content
     const contentDisplay = cosCard.querySelector('.cos-content-display');
@@ -143,7 +148,7 @@ function updateRowDisplay(cosCard, cosData) {
             parties.forEach(party => {
                 const tag = document.createElement('span');
                 tag.className = 'cos-stakeholder-tag';
-                tag.innerHTML = `<i class="fas fa-user-circle"></i> ${party}`;
+                tag.innerHTML = `<i class="fas fa-user-circle"></i> ${escapeHtml(party)}`;
                 metaLeft.insertBefore(tag, datePill);
             });
         } else {
@@ -157,7 +162,7 @@ function updateRowDisplay(cosCard, cosData) {
         // Update date pill text
         if (datePill) {
             const dateText = cosData.completion_date || 'TBD';
-            datePill.innerHTML = `<i class="fas fa-calendar"></i> ${dateText}`;
+            datePill.innerHTML = `<i class="fas fa-calendar"></i> ${escapeHtml(dateText)}`;
         }
     }
 
@@ -227,15 +232,12 @@ function stripHtmlForTextarea(htmlString) {
 // --- Status Cycling ---
 
 function handleStatusCycle(statusBlock, cosCard) {
-    const currentText = statusBlock.textContent.trim();
-    // Find current index in cycle
-    const currentIndex = STATUS_CYCLE.findIndex(s => s.toUpperCase() === currentText.toUpperCase());
-    const nextIndex = (currentIndex + 1) % STATUS_CYCLE.length;
-    const nextStatus = STATUS_CYCLE[nextIndex];
+    const previousStatus = cosCard.dataset.status || 'Proposed';
+    const currentIndex = STATUS_CYCLE.indexOf(previousStatus);
+    const nextStatus = STATUS_CYCLE[(currentIndex + 1) % STATUS_CYCLE.length];
 
     // Update display immediately for responsiveness
-    statusBlock.textContent = nextStatus.toUpperCase();
-    statusBlock.style.backgroundColor = getBadgeColorVar(nextStatus);
+    setCardStatus(cosCard, nextStatus);
 
     // Animate
     statusBlock.style.transform = 'scale(1.15)';
@@ -258,8 +260,7 @@ function handleStatusCycle(statusBlock, cosCard) {
     })
     .catch(err => {
         // Revert on failure
-        statusBlock.textContent = currentText;
-        statusBlock.style.backgroundColor = getBadgeColorVar(currentText);
+        setCardStatus(cosCard, previousStatus);
         console.error('Status cycle failed:', err);
     });
 }
@@ -307,7 +308,7 @@ function handlePhaseTableBodyClick(event) {
     } else if (button.classList.contains('delete-cos-button')) {
         handleDeleteCOS(cosCard, cosId);
     } else if (button.classList.contains('govern-phase-button')) {
-        handleGovernPhase(cosCard, cosId);
+        openCosWorkbench(cosCard);
     }
 }
 
@@ -392,7 +393,8 @@ function handleAddCOSButtonClick(event) {
     const payload = {
         content: "New Condition of Satisfaction - Click edit to define parameters.",
         status: "Proposed",
-        ssol_id: ssolId
+        ssol_id: ssolId,
+        phase: button.dataset.phase || null
     };
 
     // 4. Network Request
@@ -443,30 +445,29 @@ function handleAddCOSButtonClick(event) {
 
 // --- HTML Generator for New Cards (Matches outcome.html card structure) ---
 function createCardHTML(cos, phaseIndex = 0) {
-    const statusColor = getBadgeColorVar(cos.status || 'Proposed');
-    const statusText = (cos.status || 'Proposed').toUpperCase();
-    const content = cos.content || '';
-    const rawContent = stripHtmlForTextarea(content);
+    const status = cos.status || 'Proposed';
+    const content = cos.content || '';          // sanitized by the server
+    const rawContent = escapeHtml(stripHtmlForTextarea(content));
     const accountable = cos.accountable_party || '';
     const date = cos.completion_date || '';
+    const holographic = cos.is_holographic === false ? 'false' : 'true';
 
     // Build stakeholder tags
     let stakeholderHtml = '';
-    if (accountable) {
-        accountable.split(',').forEach(party => {
-            const p = party.trim();
-            if (p) stakeholderHtml += `<span class="cos-stakeholder-tag"><i class="fas fa-user-circle"></i> ${p}</span>`;
-        });
-    }
+    accountable.split(',').forEach(party => {
+        const p = party.trim();
+        if (p) stakeholderHtml += `<span class="cos-stakeholder-tag"><i class="fas fa-user-circle"></i> ${escapeHtml(p)}</span>`;
+    });
     if (!stakeholderHtml) {
         stakeholderHtml = `<span class="cos-stakeholder-tag" style="opacity: 0.4;"><i class="fas fa-user-plus"></i> Assign</span>`;
     }
+    const option = value => `<option value="${value}" ${status === value ? 'selected' : ''}>${value}</option>`;
 
     return `
-    <div class="cos-card" data-cos-id="${cos.id}" data-editing="false" style="--row-phase-color: var(--phase-${phaseIndex});">
+    <div class="cos-card" data-cos-id="${escapeHtml(cos.id)}" data-status="${escapeHtml(status)}" data-editing="false" data-holographic="${holographic}" style="--row-phase-color: var(--phase-${Number(phaseIndex) || 0});">
         <!-- Tier 1: Status + Content -->
         <div class="cos-card-content">
-            <span class="status-block" data-status-cycle="true" style="background-color: ${statusColor};" title="Click to change status">${statusText}</span>
+            <span class="status-block font-data tracking-widest fw-bold shadow-sm" data-status-cycle="true" style="background-color: ${statusMeta(status).color};" title="Click to change status">${statusBlockHtml(status)}</span>
             <div class="cos-content-text">
                 <div class="cos-content-display">${content}</div>
             </div>
@@ -475,12 +476,12 @@ function createCardHTML(cos, phaseIndex = 0) {
         <div class="cos-card-meta">
             <div class="cos-meta-left">
                 ${stakeholderHtml}
-                <span class="cos-date-pill"><i class="fas fa-calendar"></i> ${date || 'TBD'}</span>
+                <span class="cos-date-pill"><i class="fas fa-calendar"></i> ${escapeHtml(date || 'TBD')}</span>
             </div>
             <div class="cos-meta-actions">
                 <button class="btn btn-sm btn-link text-muted edit-cos-button" title="Edit"><i class="fas fa-pen"></i></button>
                 <button class="btn btn-sm btn-link text-danger delete-cos-button" title="Delete"><i class="fas fa-trash"></i></button>
-                <button class="btn btn-sm govern-phase-button" title="Govern"><i class="fas fa-shield-halved me-1"></i>GOVERN</button>
+                <button class="btn btn-sm govern-phase-button" title="Manage"><i class="fas fa-shield-halved me-1"></i>MANAGE</button>
             </div>
         </div>
         <!-- Edit Panel (hidden by default) -->
@@ -488,17 +489,14 @@ function createCardHTML(cos, phaseIndex = 0) {
             <textarea class="cos-content-edit-textarea">${rawContent}</textarea>
             <div class="cos-edit-fields">
                 <label><i class="fas fa-user-circle"></i> Accountable:
-                    <input type="text" class="cos-accountable-party-edit" value="${accountable}" placeholder="e.g. Marketing Team, Product Lead">
+                    <input type="text" class="cos-accountable-party-edit" value="${escapeHtml(accountable)}" placeholder="e.g. Marketing Team, Product Lead">
                 </label>
                 <label><i class="fas fa-calendar"></i> Target:
-                    <input type="date" class="cos-completion-date-edit" value="${date}">
+                    <input type="date" class="cos-completion-date-edit" value="${escapeHtml(date)}">
                 </label>
                 <label><i class="fas fa-flag"></i> Status:
                     <select class="status-edit-select" style="border-radius: 9999px; border: 1px solid #cbd5e1; padding: 4px 12px; font-family: var(--font-data); font-size: 0.75rem;">
-                        <option value="Proposed" ${cos.status === 'Proposed' ? 'selected' : ''}>Proposed</option>
-                        <option value="Active" ${cos.status === 'Active' ? 'selected' : ''}>Active</option>
-                        <option value="Completed" ${cos.status === 'Completed' ? 'selected' : ''}>Completed</option>
-                        <option value="Rejected" ${cos.status === 'Rejected' ? 'selected' : ''}>Rejected</option>
+                        ${['Proposed', 'Active', 'Completed', 'Rejected'].map(option).join('')}
                     </select>
                 </label>
             </div>
@@ -512,49 +510,159 @@ function createCardHTML(cos, phaseIndex = 0) {
 
 // --- MAIN: Launch the CE Modal Application ---
 
-export function handleCEPillClick(pill) {
-    const ceId = pill.dataset.ceId;
+// --- Opening an element's workspace, and moving around from inside it ---
+
+function requestElementModal(pill) {
     const ceType = pill.dataset.ceType || "Default";
-
-    // Safe access to NODES using window object (injected in base.html)
-    const iconClass = (window.NODES && window.NODES[ceType]?.icon) || 'fas fa-cube';
-
-    showLoadingSpinner(`INITIALIZING ${ceType.toUpperCase()} NODE...`, iconClass);
-
-    // Scrape context for the modal initialization
     const cosCard = pill.closest('.cos-card');
-    const ssolGoal = document.getElementById('ssol-goal')?.textContent.trim() || "Goal";
-    const cosContent = cosCard?.querySelector('.cos-content-display')?.innerHTML || '';
-
     const accItem = cosCard?.closest('.accordion-item');
-    const phaseText = accItem?.querySelector('.phase-title-text')?.textContent.trim() || "Unknown";
-
-    // Calculate phase index based on DOM order
     const allItems = Array.from(document.querySelectorAll('.accordion-item'));
-    const phaseIndex = accItem ? allItems.indexOf(accItem) : 0;
 
-    fetch(`/get_ce_modal/${encodeURIComponent(ceType)}`, {
+    return fetch(`/get_ce_modal/${encodeURIComponent(ceType)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-            ce_id: ceId,
-            cos_content: cosContent,
-            phase_name: phaseText,
-            phase_index: phaseIndex,
-            ssol_goal: ssolGoal
+            ce_id: pill.dataset.ceId,
+            cos_content: cosCard?.querySelector('.cos-content-display')?.innerHTML || '',
+            phase_name: accItem?.querySelector('.phase-title-text')?.textContent.trim() || "Unknown",
+            phase_index: accItem ? allItems.indexOf(accItem) : 0,
+            ssol_goal: document.getElementById('ssol-goal')?.textContent.trim() || "Goal"
         })
-    })
-    .then(handleApiResponse)
-    .then(data => {
-        if(data.modal_html) {
-            displayCEModal(data.modal_html, ceId, ceType, data.ce_data);
+    }).then(handleApiResponse);
+}
+
+/**
+ * Opens an element's workspace.
+ *
+ * origin  'workbench' if the person came through the Condition workbench
+ *         (closing the element takes them back there), otherwise 'roadmap'.
+ * hop     when another workspace is already open: { fromEl, direction, point,
+ *         onLeave }. That workspace stays on screen until the element is
+ *         ready, then the two are swapped in one motion.
+ */
+export async function handleCEPillClick(pill, origin = 'roadmap', hop = null) {
+    const ceId = pill.dataset.ceId;
+    const ceType = pill.dataset.ceType || "Default";
+    const hopping = Boolean(hop?.fromEl?.classList.contains('show'));
+
+    if (hopping) {
+        setBusy(hop.fromEl, true);
+    } else {
+        const iconClass = (window.NODES && window.NODES[ceType]?.icon) || 'fas fa-cube';
+        showLoadingSpinner(`INITIALIZING ${ceType.toUpperCase()} NODE...`, iconClass);
+    }
+
+    try {
+        const data = await requestElementModal(pill);
+        if (!data.modal_html) throw new Error('No workspace returned');
+
+        const open = instant => {
+            displayCEModal(instant ? withoutFade(data.modal_html) : data.modal_html, ceId, ceType, data.ce_data);
+            attachElementNavigation(pill, origin);
+            return document.getElementById(`ceModal-${ceId}`);
+        };
+        if (hopping) {
+            hop.onLeave?.();
+            await swapModals(hop.fromEl, hop.direction || 'deeper', () => open(true), hop.point);
+        } else {
+            open(false);
         }
-    })
-    .catch(err => {
+    } catch (err) {
         console.error(err);
         alert("System Error: Could not load node application.");
-    })
-    .finally(() => hideLoadingSpinner());
+    } finally {
+        if (hopping) setBusy(hop.fromEl, false);
+        else hideLoadingSpinner();
+    }
+}
+
+// Adds to the element workspace: a way back to its condition, a mini-map of
+// the condition's other elements, previous/next, and the arrow keys.
+function attachElementNavigation(pill, origin) {
+    const cosCard = pill.closest('.cos-card');
+    const modalEl = document.getElementById(`ceModal-${pill.dataset.ceId}`);
+    const actions = modalEl?.querySelector('.ce-modal-header .d-flex.gap-2');
+    if (!cosCard || !modalEl || !actions) return;
+
+    const siblings = [...cosCard.querySelectorAll('.cos-content-display [data-ce-id]')];
+    const index = siblings.indexOf(pill);
+    let leaving = false;        // true once a hop away from this workspace has started
+
+    const goToCondition = () => {
+        if (leaving) return;
+        leaving = true;
+        swapModals(modalEl, 'up', () => {
+            openCosWorkbench(cosCard, { instant: true });        // shows at once; its data follows
+            return document.getElementById('cosWorkbenchModal');
+        });
+    };
+    const goToSibling = target => {
+        if (leaving || !target || target === pill) return;
+        const direction = siblings.indexOf(target) > index ? 'forward' : 'back';
+        handleCEPillClick(target, origin, { fromEl: modalEl, direction, onLeave: () => { leaving = true; } });
+    };
+    const step = delta => goToSibling(siblings[(index + delta + siblings.length) % siblings.length]);
+
+    // Closing an element reached through the workbench (Done, the X, Esc or a
+    // click outside) goes back up to the workbench in the same motion.
+    modalEl.addEventListener('hide.bs.modal', event => {
+        if (leaving || origin !== 'workbench') return;
+        event.preventDefault();
+        goToCondition();
+    });
+    modalEl.addEventListener('hidden.bs.modal', () => { if (!leaving) pulseCard(cosCard); }, { once: true });
+
+    // --- Header: back to the condition, previous / next ---
+    const nav = document.createElement('div');
+    nav.className = 'ce-nav d-flex align-items-center gap-1';
+    nav.setAttribute('role', 'navigation');
+    nav.setAttribute('aria-label', 'Condition and its elements');
+
+    const back = document.createElement('button');
+    back.type = 'button';
+    back.className = 'btn btn-glass font-data d-flex align-items-center gap-2';
+    back.title = 'Back to the condition this element belongs to';
+    back.innerHTML = '<i class="fas fa-arrow-turn-up fa-flip-horizontal"></i> <span class="ce-nav-label">CONDITION</span>';
+    back.addEventListener('click', goToCondition);
+    nav.append(back);
+
+    if (siblings.length > 1 && index !== -1) {
+        const stepButton = (delta, iconClass, word, key) => {
+            const target = siblings[(index + delta + siblings.length) % siblings.length];
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'btn btn-glass ce-nav-step';
+            button.title = `${word} element: ${target.textContent.trim()} (${key})`;
+            button.setAttribute('aria-label', button.title);
+            button.innerHTML = `<i class="fas ${iconClass}"></i>`;
+            button.addEventListener('click', () => step(delta));
+            return button;
+        };
+        nav.append(stepButton(-1, 'fa-chevron-left', 'Previous', '←'), stepButton(1, 'fa-chevron-right', 'Next', '→'));
+        bindArrowKeys(modalEl, { prev: () => step(-1), next: () => step(1) });
+
+        // --- Rail: the condition's elements as a mini-map ---
+        const rail = modalEl.querySelector('.ce-progress-bar > .d-flex');
+        if (rail) {
+            const map = document.createElement('div');
+            map.className = 'ws-map';
+            buildMiniMap(map, siblings.map((sibling, i) => {
+                const node = (window.NODES && window.NODES[sibling.dataset.ceType]) || {};
+                return {
+                    label: `${sibling.textContent.trim()} (${sibling.dataset.ceType || 'Element'})`,
+                    color: node.color, icon: node.icon || 'fa-solid fa-cube',
+                    current: i === index, filled: true,
+                    onSelect: () => goToSibling(sibling),
+                };
+            }), 'Elements of this condition');
+            rail.insertBefore(map, rail.lastElementChild);
+        }
+    }
+
+    const divider = document.createElement('div');
+    divider.className = 'vr bg-white opacity-50 mx-1 d-none d-md-block';
+    divider.style.height = '24px';
+    actions.prepend(nav, divider);
 }
 
 // --- GLOBAL LISTENERS ---
@@ -584,267 +692,15 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 
-// --- GOVERNANCE ---
-
-let currentGovernCosId = null;
-
-function handleGovernPhase(cosCard, cosId) {
-    currentGovernCosId = cosId;
-
-    // Get COS content to display
-    const contentDisplay = cosCard.querySelector('.cos-content-display');
-    const modalTextContainer = document.getElementById('governModalCosText');
-    if(contentDisplay && modalTextContainer) {
-        modalTextContainer.innerHTML = contentDisplay.innerHTML;
-    }
-    
-    // Dynamically match header color to the phase color
-    const header = document.getElementById('governModalHeader');
-    if (header) {
-        const phaseColor = getComputedStyle(cosCard).getPropertyValue('--row-phase-color').trim() || '#0ea5e9';
-        header.style.backgroundColor = phaseColor;
-    }
-    
-    // Set current values
-    const currentStatus = cosCard.querySelector('.status-edit-select')?.querySelector('option[selected]')?.value || 'Active';
-    const currentAccountable = cosCard.querySelector('.cos-accountable-party-edit')?.value || '';
-    
-    document.getElementById('governStatus').value = currentStatus;
-    document.getElementById('governAccountable').value = currentAccountable;
-    document.getElementById('governShoebox').value = '';
-    document.getElementById('governNotes').value = '';
-    
-    // Clear the file lister
-    window.governSelectedFiles = [];
-    const fileListEl = document.getElementById('shoeboxFileList');
-    if (fileListEl) fileListEl.innerHTML = '';
-    
-    // Attempt to load ledger if it exists (fetching the COS data directly might be better, 
-    // but for now we just show it empty until they submit. Ideally, we would fetch the COS data here)
-    const ledgerContainer = document.getElementById('governLedgerContainer');
-    ledgerContainer.style.display = 'none';
-
-    // Show Modal
-    const modalEl = document.getElementById('governModal');
-    if(modalEl) {
-        const modal = new bootstrap.Modal(modalEl);
-        modal.show();
-    }
-}
+// --- CONDITION WORKBENCH ---
+// The MANAGE button opens the workbench (cos_workbench.js). It reports back
+// here so the card behind it always shows what the workbench shows.
 
 document.addEventListener('DOMContentLoaded', () => {
-    
-    // --- File Chooser Logic ---
-    window.governSelectedFiles = [];
-    const dropZone = document.getElementById('shoeboxDropZone');
-    const fileInput = document.getElementById('governShoeboxFiles');
-    const fileList = document.getElementById('shoeboxFileList');
-
-    if (dropZone && fileInput && fileList) {
-        dropZone.addEventListener('click', () => fileInput.click());
-        
-        dropZone.addEventListener('dragover', (e) => {
-            e.preventDefault();
-            dropZone.style.borderColor = 'var(--aviation-teal)';
-            dropZone.style.background = '#e0f2fe';
-        });
-        
-        dropZone.addEventListener('dragleave', (e) => {
-            e.preventDefault();
-            dropZone.style.borderColor = '#cbd5e1';
-            dropZone.style.background = '#f8fafc';
-        });
-        
-        dropZone.addEventListener('drop', (e) => {
-            e.preventDefault();
-            dropZone.style.borderColor = '#cbd5e1';
-            dropZone.style.background = '#f8fafc';
-            if(e.dataTransfer.files.length) {
-                handleFiles(e.dataTransfer.files);
-            }
-        });
-
-        fileInput.addEventListener('change', (e) => {
-            if(e.target.files.length) {
-                handleFiles(e.target.files);
-            }
-            // Reset input so the same file can be selected again if removed
-            fileInput.value = '';
-        });
-
-        function handleFiles(files) {
-            Array.from(files).forEach(file => {
-                window.governSelectedFiles.push(file);
-            });
-            renderFileList();
-        }
-
-        function renderFileList() {
-            fileList.innerHTML = '';
-            window.governSelectedFiles.forEach((file, idx) => {
-                const size = (file.size / 1024).toFixed(1) + ' KB';
-                const div = document.createElement('div');
-                div.className = 'd-flex align-items-center justify-content-between p-2 border rounded-3 bg-white shadow-sm';
-                div.innerHTML = `
-                    <div class="d-flex align-items-center gap-2 overflow-hidden">
-                        <i class="fas fa-file-lines text-muted"></i>
-                        <div class="text-truncate font-body small text-dark">${file.name}</div>
-                        <div class="font-data x-small text-muted ms-2">${size}</div>
-                    </div>
-                    <button type="button" class="btn btn-sm btn-link text-danger p-0 ms-2" onclick="removeShoeboxFile(${idx})"><i class="fas fa-times"></i></button>
-                `;
-                fileList.appendChild(div);
-            });
-        }
-
-        window.removeShoeboxFile = function(idx) {
-            window.governSelectedFiles.splice(idx, 1);
-            renderFileList();
-        }
-    }
-
-    // --- Submission Logic ---
-    const submitGovernBtn = document.getElementById('submitGovernBtn');
-    if(submitGovernBtn) {
-        submitGovernBtn.addEventListener('click', async () => {
-            if(!currentGovernCosId) return;
-            
-            submitGovernBtn.disabled = true;
-            submitGovernBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> RECORDING...';
-            
-            // Construct Shoebox Content (combining files and text links)
-            let finalShoeboxData = document.getElementById('governShoebox').value.trim();
-            if (window.governSelectedFiles.length > 0) {
-                const fileNames = window.governSelectedFiles.map(f => f.name).join(', ');
-                finalShoeboxData = `Attached Files: [${fileNames}]\n${finalShoeboxData}`;
-            }
-            
-            const payload = {
-                status: document.getElementById('governStatus').value,
-                accountable: document.getElementById('governAccountable').value.trim(),
-                shoebox: finalShoeboxData,
-                notes: document.getElementById('governNotes').value.trim()
-            };
-            
-            try {
-                const response = await fetch(`/api/cos/${currentGovernCosId}/govern`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
-                });
-                
-                const data = await handleApiResponse(response);
-                if (data.success) {
-                    // Reload the page to reflect all changes in the UI natively
-                    window.location.reload();
-                }
-            } catch (error) {
-                console.error("Governance Error:", error);
-                alert("Failed to record governance decision. See console.");
-                submitGovernBtn.disabled = false;
-                submitGovernBtn.innerHTML = 'RECORD DECISION';
-            }
-        });
-    }
-});
-
-function runCosDiagnostics() {
-    if(!currentGovernCosId) return;
-
-    const loader = document.getElementById('cosDiagnosticsLoader');
-    const resultsContainer = document.getElementById('cosDiagnosticsResults');
-    const feed = document.getElementById('cosAdvocateFeed');
-
-    loader.classList.remove('d-none');
-    resultsContainer.innerHTML = '';
-
-    fetch(`/api/cos/${currentGovernCosId}/diagnose`, { method: 'POST' })
-    .then(r => r.json())
-    .then(data => {
-        if(data.success && data.diagnostics) {
-            renderDiagnostics(data.diagnostics);
-            if(data.diagnostics.advocate_message) {
-                appendCosAdvocateMessage(data.diagnostics.advocate_message);
-            }
-        } else {
-            throw new Error(data.error || "Failed to analyze diagnostics.");
-        }
-    })
-    .catch(err => {
-        resultsContainer.innerHTML = `<div class="text-danger small p-3 text-center">${err.message}</div>`;
-    })
-    .finally(() => {
-        loader.classList.add('d-none');
+    initCosWorkbench({
+        onOpenElement: (pill, hop) => handleCEPillClick(pill, 'workbench', hop),
+        onCosChanged: updateRowDisplay,
     });
-}
-
-function renderDiagnostics(diag) {
-    const resultsContainer = document.getElementById('cosDiagnosticsResults');
-    resultsContainer.style.pointerEvents = 'auto';
-    resultsContainer.classList.remove('opacity-50');
-
-    let html = '';
-    const axes = [
-        { key: 'relatedness', label: 'RELATEDNESS', icon: 'fa-users', desc: 'Party alignment & presence' },
-        { key: 'possibility', label: 'POSSIBILITY', icon: 'fa-eye', desc: 'Vision & shared goal' },
-        { key: 'opportunity', label: 'OPPORTUNITY', icon: 'fa-map', desc: 'Available paths & options' },
-        { key: 'action', label: 'ACTION', icon: 'fa-person-running', desc: 'Execution & blockers' },
-        { key: 'completion', label: 'COMPLETION', icon: 'fa-flag-checkered', desc: 'Closure & finalization' }
-    ];
-
-    axes.forEach(axis => {
-        const status = diag[axis.key] || 'Warning';
-        let color = '#f59e0b';
-        let iconHtml = '<i class="fas fa-triangle-exclamation"></i>';
-
-        if(status === 'Clear') {
-            color = '#10b981';
-            iconHtml = '<i class="fas fa-check-circle"></i>';
-        } else if(status === 'Blocked') {
-            color = '#ef4444';
-            iconHtml = '<i class="fas fa-radiation"></i>';
-        }
-
-        html += `
-            <div class="d-flex align-items-center justify-content-between p-3 rounded-3 border bg-white shadow-sm transition-all" style="border-left: 4px solid ${color} !important;">
-                <div class="d-flex align-items-center gap-3">
-                    <div class="rounded-circle d-flex align-items-center justify-content-center" style="width:32px;height:32px;background:${color}20;color:${color};">
-                        <i class="fas ${axis.icon}"></i>
-                    </div>
-                    <div>
-                        <div class="font-data x-small fw-bold tracking-widest text-dark">${axis.label}</div>
-                        <div class="font-body x-small text-muted">${axis.desc}</div>
-                    </div>
-                </div>
-                <div class="d-flex align-items-center gap-2 font-data small fw-bold" style="color:${color};">
-                    ${iconHtml} ${status.toUpperCase()}
-                </div>
-            </div>
-        `;
-    });
-
-    resultsContainer.innerHTML = html;
-}
-
-function appendCosAdvocateMessage(msg) {
-    const feed = document.getElementById('cosAdvocateFeed');
-    const msgHtml = `
-        <div class="d-flex gap-3 ai-message fade-in mt-3">
-            <div class="flex-shrink-0"><div class="avatar shadow-sm d-flex align-items-center justify-content-center" style="width: 32px; height: 32px; border-radius: 50%; background: linear-gradient(135deg, var(--aviation-teal), #0097a7);"><i class="fas fa-robot text-white small"></i></div></div>
-            <div class="p-3 rounded-4 shadow-sm font-body text-dark flex-grow-1" style="background: #f8fafc; border: 1px solid rgba(0,188,212,0.1); font-size: 0.9rem;">
-                ${msg}
-            </div>
-        </div>
-    `;
-    feed.insertAdjacentHTML('beforeend', msgHtml);
-    feed.scrollTop = feed.scrollHeight;
-}
-
-document.addEventListener("DOMContentLoaded", () => {
-    const btnRunDiag = document.getElementById('btnRunCosDiagnostics');
-    if(btnRunDiag) {
-        btnRunDiag.addEventListener('click', runCosDiagnostics);
-    }
 });
 
 // --- WORKSHOP ACCOUNTABLE MODAL ---
