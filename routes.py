@@ -1,24 +1,18 @@
 # routes.py
 import os
+import re
 import json
-import uuid
-import logging
 import asyncio
+import threading
 import pdfkit
 from uuid import UUID
-from datetime import date, timedelta, datetime
-from dotenv import load_dotenv
+from datetime import datetime, timezone
 from bs4 import BeautifulSoup
-from werkzeug.exceptions import BadRequest, NotFound
 from flask import Blueprint, render_template, request, flash, redirect, url_for, \
-                    jsonify, make_response, current_app, send_from_directory
-
-# --- App Context & Stores ---
-USE_DATABASE = os.environ.get('USE_DATABASE', 'False').lower() in ('true', '1', 't', 'y', 'yes')
-from store import ssol_store, cos_store, goal_store # <--- Added for In-Memory Support
+                    jsonify, make_response, current_app, send_from_directory, send_file
 
 # --- Data Models & Config ---
-from models import get_engine_and_session, SSOL, COS
+from models import db, PHASES
 from ce_nodes import NODES
 from system_nodes import SYSTEM_NODES
 from system_templates import (
@@ -27,25 +21,30 @@ from system_templates import (
 )
 
 # --- Service Layers ---
-from ai_service import cleanup_gemini_client, generate_chat_response, generate_governance_report
+from ai_service import cleanup_gemini_client, generate_chat_response, generate_json, \
+                       generate_governance_report, parse_json_response
 from utilities import generate_goal, analyze_user_input, is_input_compliant, \
                     generate_outcome_data, generate_ai_data, generate_image, \
-                    format_ssol_text, format_cos_content_badge
+                    generate_accountable_suggestions, format_ssol_text, format_cos_content_badge
+from sanitize import sanitize_html, sanitize_for_pdf, html_to_text
+from ce_templates import generate_dynamic_modal
+import evidence_store
+from evidence_store import EvidenceError
 
-# --- Speculation Operations ---
+# --- Speculation Operations (all persistence goes through speculate.py) ---
 from speculate import get_ce_by_id as speculate_get_ce_by_id, \
                       update_ce_by_id as speculate_update_ce_by_id, \
                       create_cos as speculate_create_cos, \
                       get_cos_by_id as speculate_get_cos_by_id, \
+                      list_cos_for_ssol as speculate_list_cos, \
                       update_cos_by_id as speculate_update_cos_by_id, \
                       delete_cos_by_id as speculate_delete_cos_by_id, \
-                      analyze_cos as speculate_analyze_cos, \
-                      create_ssol as speculate_create_ssol
-
-# --- Template Generators ---
-from ce_templates import generate_dynamic_modal
-
-load_dotenv()
+                      record_governance_decision, solidify_cos, \
+                      get_cos_workbench, add_evidence, remove_evidence, get_evidence_record, \
+                      diagnose_cos_breakdowns, \
+                      create_ssol as speculate_create_ssol, \
+                      get_ssol_by_id as speculate_get_ssol, \
+                      update_ssol as speculate_update_ssol
 
 routes_bp = Blueprint('routes_bp', __name__)
 
@@ -62,39 +61,55 @@ async def teardown_request(exception=None):
 # 2. INTERNAL HELPERS (Data Persistence - Hybrid Support)
 # ==============================================================================
 
-def speculate_update_ssol_system_node_internal(ssol_id_str, key, value):
+def _load_ssol_context(ssol_id):
+    """SSOL as a dict ({} if the id is missing, malformed or unknown)."""
+    if not ssol_id:
+        return {}
+    return speculate_get_ssol(ssol_id) or {}
+
+
+def _physics_instructions(ssol_context: dict) -> list:
+    """The System Physics of an SSOL as prompt lines (the Attenuation Layer)."""
+    lines = []
+    if not ssol_context:
+        return lines
+    if ssol_context.get('title'):
+        lines.append(f"PROJECT GOAL: {ssol_context['title']}")
+    for key, val in (ssol_context.get('system_data') or {}).items():
+        config = SYSTEM_NODES.get(key)
+        if config and 'prompt_injection' in config and val:
+            try:
+                lines.append(config['prompt_injection'].format(value=val))
+            except (KeyError, IndexError, ValueError):
+                lines.append(f"{key}: {val}")
+    return lines
+
+
+def _json_body() -> dict:
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+
+def _start_image_generation(prompt: str, ssol_id: str):
     """
-    Updates the system_data JSON column directly from backend logic.
-    Handles both SQL and In-Memory stores.
+    Generates the SSOL illustration off the request path. The outcome page
+    polls /get_ssol_image until the file exists, so nothing waits on this.
     """
-    ssol_id_str = str(ssol_id_str)
-    
-    if USE_DATABASE:
-        engine, session = get_engine_and_session()
-        try:
-            ssol = session.query(SSOL).get(UUID(ssol_id_str))
-            if ssol:
-                # SQLAlchemy requires reassignment of JSON types
-                current_data = dict(ssol.system_data or {})
-                current_data[key] = value
-                ssol.system_data = current_data
-                session.commit()
-                return True
-            return False
-        except Exception as e:
-            current_app.logger.error(f"Internal System Node Update Failed (DB): {e}")
-            session.rollback()
-            return False
-        finally:
-            session.close()
-    else:
-        # In-Memory Logic
-        if ssol_id_str in ssol_store:
-            current_data = ssol_store[ssol_id_str].get('system_data', {})
-            current_data[key] = value
-            ssol_store[ssol_id_str]['system_data'] = current_data
-            return True
-        return False
+    app = current_app._get_current_object()
+
+    def worker():
+        async def run():
+            try:
+                await generate_image(prompt, ssol_id)
+            finally:
+                await cleanup_gemini_client()
+        with app.app_context():
+            try:
+                asyncio.run(run())
+            except Exception as e:
+                app.logger.warning(f"Image generation failed for SSOL {ssol_id}: {e}")
+
+    threading.Thread(target=worker, name=f"ssol-image-{ssol_id}", daemon=True).start()
 
 # ==============================================================================
 # 3. BASIC NAVIGATION
@@ -102,7 +117,7 @@ def speculate_update_ssol_system_node_internal(ssol_id_str, key, value):
 
 @routes_bp.route('/favicon.ico')
 def favicon():
-    return send_from_directory(os.path.join(current_app.root_path, 'static'), 'favicon.ico', mimetype='image/vnd.microsoft.icon')
+    return send_from_directory(os.path.join(current_app.static_folder, 'images'), 'favicon.ico', mimetype='image/vnd.microsoft.icon')
 
 @routes_bp.route('/')
 def index():
@@ -122,7 +137,11 @@ async def debug_bypass():
     Creates a sample SSOL with pre-baked phases and conditions,
     then redirects straight to the outcome page.
     Usage: Navigate to http://127.0.0.1:5000/debug
+    Only available when the app runs in debug mode.
     """
+    if not current_app.debug:
+        return redirect(url_for('routes_bp.index'))
+
     # 1. System Physics (pre-baked wizard answers)
     system_data = {
         'GOAL': 'Sustainable Urban Farming Network',
@@ -146,15 +165,12 @@ async def debug_bypass():
 
     # 2. Create SSOL Container
     ssol_id_str = speculate_create_ssol(
-        USE_DATABASE,
         'Sustainable Urban Farming Network',
         'Establish a network of community-scale urban farms across metropolitan food deserts, '
         'providing affordable fresh produce through vertical farming technology and local partnerships.',
         domain='Agriculture & Food Systems',
         system_data=system_data
     )
-    ssol_id_uuid = UUID(ssol_id_str)
-
     # 3. Pre-baked Phases & Conditions (with CE tags for pill rendering)
     sample_phases = {
         'Discovery': [
@@ -205,23 +221,13 @@ async def debug_bypass():
         ]
     }
 
-    # 4. Create COS entries (with baseline system pills)
+    # 4. Create COS entries, each in its phase
     for phase_name, cos_items in sample_phases.items():
         for cos_content in cos_items:
-            try:
-                await speculate_create_cos(
-                    USE_DATABASE,
-                    ssol_id=ssol_id_uuid,
-                    content=cos_content,
-                    status='Proposed'
-                )
-            except Exception as e:
-                current_app.logger.error(f"Debug: Error creating COS: {e}")
+            speculate_create_cos(ssol_id_str, cos_content, status='Proposed', phase=phase_name, commit=False)
+    db.session.commit()
 
-    # 5. Save domain icon
-    speculate_update_ssol_system_node_internal(ssol_id_str, 'domain_icon', 'fas fa-seedling')
-
-    current_app.logger.info(f"🔧 DEBUG BYPASS: Created sample SSOL {ssol_id_str}")
+    current_app.logger.info(f"DEBUG BYPASS: Created sample SSOL {ssol_id_str}")
     return redirect(url_for('routes_bp.view_ssol', ssol_id=ssol_id_str))
 
 @routes_bp.route('/analyze_input', methods=['POST'])
@@ -230,10 +236,8 @@ async def analyze_input_route():
     if not text:
         return jsonify({'error': 'No text provided'}), 400
     
-    return jsonify({
-        'keywords': await analyze_user_input(text), 
-        'compliance': await is_input_compliant(text)
-    })
+    keywords, compliance = await asyncio.gather(analyze_user_input(text), is_input_compliant(text))
+    return jsonify({'keywords': keywords, 'compliance': compliance})
 
 # ==============================================================================
 # 4. GOAL SELECTION WIZARD
@@ -242,7 +246,7 @@ async def analyze_input_route():
 @routes_bp.route('/goal_selection', methods=['POST'])
 async def goal_selection():
     if request.method == 'POST':
-        user_input = request.form['user_text'].strip()
+        user_input = request.form.get('user_text', '').strip()
         if not user_input:
             flash("Please enter your possibility or goal.", "error")
             return render_template('input.html')
@@ -272,16 +276,7 @@ def resume_goal_selection(ssol_id):
         flash("Invalid solution ID.", "error")
         return redirect(url_for('routes_bp.index'))
 
-    # Retrieve SSOL
-    ssol = None
-    if USE_DATABASE:
-        engine, SessionLocal = get_engine_and_session()
-        with SessionLocal() as session:
-            ssol_obj = session.query(SSOL).filter(SSOL.id == ssol_uuid).first()
-            if ssol_obj:
-                ssol = ssol_obj.to_dict()
-    else:
-        ssol = ssol_store.get(ssol_uuid)
+    ssol = speculate_get_ssol(ssol_uuid)
 
     if not ssol:
         flash("Session not found. It may have expired or been deleted.", "error")
@@ -309,7 +304,10 @@ def resume_goal_selection(ssol_id):
         initial_wizard_state=clean_wizard_state
     )
 
-import re
+# A CE appears in saved content as a rendered pill (data-ce-id=...); raw <ce> tags
+# only exist before a COS is saved. Count either.
+_CE_MARKER_RE = re.compile(r'<ce[\s>]|data-ce-id=')
+
 def calculate_ssol_telemetry(sys_data, all_cos_list, phases_map=None):
     """
     Calculates the Telemetry Dashboard data for an SSOL.
@@ -319,7 +317,7 @@ def calculate_ssol_telemetry(sys_data, all_cos_list, phases_map=None):
     - All counts derive from actual data structures
     - LogicNode scaffolding uses strict schema for future table migration
     """
-    phases_ordered = ['Discovery', 'Engagement', 'Action', 'Completion', 'Legacy']
+    phases_ordered = PHASES
     
     # --- 1. Per-Phase Statistics ---
     phase_stats = {}
@@ -334,7 +332,7 @@ def calculate_ssol_telemetry(sys_data, all_cos_list, phases_map=None):
             
             for cos in cos_list:
                 content = cos.get('content', '') if isinstance(cos, dict) else getattr(cos, 'content', '')
-                ce_matches = re.findall(r'<ce[^>]*>', content)
+                ce_matches = _CE_MARKER_RE.findall(content or '')
                 ce_count += len(ce_matches)
             
             total_cos += cos_count
@@ -356,7 +354,7 @@ def calculate_ssol_telemetry(sys_data, all_cos_list, phases_map=None):
         # Count CEs from flat list
         for cos in all_cos_list:
             content = cos.get('content', '') if isinstance(cos, dict) else getattr(cos, 'content', '')
-            ce_matches = re.findall(r'<ce[^>]*>', content)
+            ce_matches = _CE_MARKER_RE.findall(content or '')
             total_ces += len(ce_matches)
     
     # Normalize density (0-100) based on max phase weight
@@ -375,7 +373,7 @@ def calculate_ssol_telemetry(sys_data, all_cos_list, phases_map=None):
     if isinstance(logic_nodes, str):
         try:
             logic_nodes = json.loads(logic_nodes)
-        except:
+        except json.JSONDecodeError:
             logic_nodes = []
     
     # Scaffold logic nodes from CE count if none exist
@@ -491,21 +489,22 @@ async def outcome():
             if 'phase_summaries' in structured_solution_json:
                 final_system_data['_phase_summaries'] = structured_solution_json['phase_summaries']
 
+            # The charter is stored with the physics so it survives edits to the goal text
+            final_system_data['raw_summary'] = structured_solution_json.get('ssolsummary', '')
+            if domain_icon:
+                final_system_data['domain_icon'] = domain_icon
+
             # 4. CREATE SSOL CONTAINER
             ssol_id_str = speculate_create_ssol(
-                USE_DATABASE, 
                 selected_goal_title, 
                 selected_goal_text, 
                 domain=domain,
                 system_data=final_system_data 
             )
-            ssol_id_uuid = UUID(ssol_id_str)
 
-            # 4.5. CREATE BASELINE CEs FROM SYSTEM PILLS
-            # By instantiating these as CE atoms, we ensure they are queryable and resolvable 
-            # by the Arbitration Pane, while leaving the flat final_system_data on the SSOL for mobility.
-            
-            # Map system physics keys to the correct CE node types from ce_nodes.py
+            # 4.5. CREATE BASELINE CONDITIONS FROM SYSTEM PILLS
+            # Instantiating these as CE atoms makes them queryable and resolvable
+            # by the Arbitration Pane, while the flat system_data stays on the SSOL.
             SYSTEM_KEY_TO_CE_TYPE = {
                 'BUDGET': 'Financial',
                 'HORIZON': 'Timeline',
@@ -518,72 +517,39 @@ async def outcome():
             }
             
             for key, value in final_system_data.items():
-                # Only create Baseline CEs for valid System Ontology keys
-                if key not in SYSTEM_KEY_TO_CE_TYPE:
-                    continue 
-                    
-                if value and str(value).strip():
-                    # Map the system key to a real CE node type
-                    ce_type = SYSTEM_KEY_TO_CE_TYPE.get(key, 'Default')
-                    ce_label = "Constraint" if key in ["DIRECTIVE", "AVOIDANCE", "HORIZON", "BUDGET"] else "Guideline"
-                    pill_content = f"[{ce_label.upper()}] The foundational {key.lower()} for this roadmap is defined as: <ce type='{ce_type}'>{value}</ce>"
-                    
-                    try:
-                        await speculate_create_cos(
-                            USE_DATABASE,
-                            ssol_id=ssol_id_uuid,
-                            content=pill_content,
-                            status='Proposed'
-                        )
-                    except Exception as ce_err:
-                        current_app.logger.error(f"Error generating baseline CE for {key}: {ce_err}")
+                if key not in SYSTEM_KEY_TO_CE_TYPE or not value or not str(value).strip():
+                    continue
+                ce_type = SYSTEM_KEY_TO_CE_TYPE[key]
+                ce_label = "Constraint" if key in ["DIRECTIVE", "AVOIDANCE", "HORIZON", "BUDGET"] else "Guideline"
+                pill_content = f"[{ce_label.upper()}] The foundational {key.lower()} for this roadmap is defined as: <ce type='{ce_type}'>{value}</ce>"
+                # Foundational constraints frame the whole roadmap; they open Discovery
+                speculate_create_cos(ssol_id_str, pill_content, status='Proposed', phase='Discovery', commit=False)
 
-            # 5. CREATE PHASES & CONDITIONS (Standard Logic)
-            if 'phases' in structured_solution_json:
-                for phase_name, cos_items in structured_solution_json['phases'].items():
-                    for cos_content_with_tags in cos_items:
-                        if not cos_content_with_tags: continue
-                        try:
-                            await speculate_create_cos(
-                                USE_DATABASE, 
-                                ssol_id=ssol_id_uuid, 
-                                content=cos_content_with_tags, 
-                                status='Proposed'
-                            )
-                        except Exception as cos_err:
-                            current_app.logger.error(f"Error generating COS: {cos_err}")
+            # 5. CREATE PHASES & CONDITIONS (each COS keeps the phase the engine put it in)
+            for phase_name, cos_items in structured_solution_json.get('phases', {}).items():
+                if not isinstance(cos_items, list):
+                    continue
+                for cos_content_with_tags in cos_items:
+                    if not cos_content_with_tags: continue
+                    speculate_create_cos(ssol_id_str, cos_content_with_tags, status='Proposed',
+                                         phase=phase_name, commit=False)
+            db.session.commit()
 
-            # 6. ASYNC IMAGE GENERATION
-            try:
-                image_prompt = f"""
-                A vibrant, isometric, mid-century retro illustration of '{selected_goal_title}: {selected_goal_text}' 
-                fulfilled. Context: {domain}. Style: 1950s Popular Science magazine cover meets Mary Blair.
-                Characteristics: Saturated technicolor palette (#ff7043, #26c6da, #ab47bc, #ffa726), 
-                painterly lithograph texture, idealized realism, optimistic composition. No text.
-                """
-                await generate_image(image_prompt, ssol_id_str)
-            except Exception as e:
-                current_app.logger.warning(f"Image gen trigger failed: {e}")
-
-            # 7. SAVE ARTIFACTS & REDIRECT
-            
-            # A. Save Raw Summary
-            raw_ai_summary = structured_solution_json.get('ssolsummary', '')
-            speculate_update_ssol_system_node_internal(ssol_id_str, 'raw_summary', raw_ai_summary)
-            
-            # Save the Domain Icon specifically for the Dashboard Hero view
-            if domain_icon:
-                speculate_update_ssol_system_node_internal(ssol_id_str, 'domain_icon', domain_icon)
-                
-            # Save the Raw Summary for the Charter
-            raw_ai_summary = structured_solution_json.get('ssolsummary', '')
-            speculate_update_ssol_system_node_internal(ssol_id_str, 'raw_summary', raw_ai_summary)
+            # 6. IMAGE GENERATION (background; the page polls for it)
+            image_prompt = f"""
+            A vibrant, isometric, mid-century retro illustration of '{selected_goal_title}: {selected_goal_text}' 
+            fulfilled. Context: {domain}. Style: 1950s Popular Science magazine cover meets Mary Blair.
+            Characteristics: Saturated technicolor palette (#ff7043, #26c6da, #ab47bc, #ffa726), 
+            painterly lithograph texture, idealized realism, optimistic composition. No text.
+            """
+            _start_image_generation(image_prompt, ssol_id_str)
 
             return redirect(url_for('routes_bp.view_ssol', ssol_id=ssol_id_str))
 
         except Exception as e:
+            db.session.rollback()
             current_app.logger.error(f"CRITICAL error in /outcome: {e}", exc_info=True)
-            flash(f"System Critical Error: {e}", "error")
+            flash("The roadmap could not be generated. Nothing was saved; please try again.", "error")
             return redirect(url_for('routes_bp.index'))
 
     return redirect(url_for('routes_bp.index'))
@@ -596,50 +562,13 @@ async def outcome():
 def view_ssol(ssol_id):
     """
     Re-hydrates the SSPEC Dashboard.
-    Supports both SQL and In-Memory modes via Hybrid Logic.
     """
-    
-    ssol_data_payload = {}
-    all_cos_list = []
-    
-    # --- DATA FETCHING (Hybrid) ---
-    if USE_DATABASE:
-        engine, session = get_engine_and_session()
-        try:
-            ssol_obj = session.query(SSOL).get(ssol_id)
-            if not ssol_obj:
-                flash("Structured Solution not found.", "error")
-                return redirect(url_for('routes_bp.index'))
-            
-            # Populate basic data
-            ssol_data_payload = ssol_obj.to_dict() # Helper creates dict
-            # Add dynamic field fallback
-            ssol_data_payload['system_data'] = ssol_obj.system_data or {}
-            
-            # Fetch COS
-            all_cos_list = [c.to_dict() for c in ssol_obj.cos]
-            
-        except Exception as e:
-            current_app.logger.error(f"DB Error viewing SSOL: {e}")
-            flash("Database Error.", "error")
-            return redirect(url_for('routes_bp.index'))
-        finally:
-            session.close()
-    else:
-        # IN-MEMORY LOGIC
-        ssol_id_str = str(ssol_id)
-        raw_ssol = ssol_store.get(ssol_id_str)
-        
-        if not raw_ssol:
-            flash("Structured Solution not found (In-Memory).", "error")
-            return redirect(url_for('routes_bp.index'))
-            
-        ssol_data_payload = raw_ssol.copy()
-        if 'system_data' not in ssol_data_payload:
-            ssol_data_payload['system_data'] = {}
-            
-        # Manually filter COS for this SSOL
-        all_cos_list = [c for c in cos_store.values() if c['ssol_id'] == ssol_id_str]
+
+    ssol_data_payload = speculate_get_ssol(ssol_id)
+    if not ssol_data_payload:
+        flash("Structured Solution not found.", "error")
+        return redirect(url_for('routes_bp.index'))
+    all_cos_list = speculate_list_cos(ssol_id)
 
     # --- UI REHYDRATION (Common Logic) ---
     try:
@@ -651,8 +580,7 @@ def view_ssol(ssol_id):
         #     in the wizard-captured system_data. Extract them for sidebar reciprocity.
         raw_summary = sys_data.get('raw_summary', ssol_data_payload.get('description', ""))
         if raw_summary:
-            from bs4 import BeautifulSoup as BS4
-            charter_soup = BS4(str(raw_summary), 'html.parser')
+            charter_soup = BeautifulSoup(str(raw_summary), 'html.parser')
             for sys_tag in charter_soup.find_all('sys'):
                 tag_type = sys_tag.get('type', '').upper()
                 tag_value = sys_tag.get_text().strip()
@@ -678,28 +606,31 @@ def view_ssol(ssol_id):
         # 2. Executive Charter
         formatted_summary = format_ssol_text(raw_summary, phase_index=0, system_data=sys_data)
 
-        # Apply COS content badge formatting for display
+        # Stored content is rendered unescaped, so it is reduced to the
+        # allowlist here (this also covers rows saved before sanitizing on write),
+        # then the constraint/guideline badge is applied.
         for cos in all_cos_list:
-            if 'content' in cos:
-                cos['content'] = format_cos_content_badge(cos['content'])
+            cos['content'] = format_cos_content_badge(sanitize_html(cos.get('content', '')))
 
-        # 3. Phase Grid Reconstruction
-        phases_ordered = ['Discovery', 'Engagement', 'Action', 'Completion', 'Legacy']
+        # 3. Phase Grid: each COS sits in the phase it was created in.
+        phases_ordered = PHASES
         phases_map = {p: [] for p in phases_ordered}
         
-        if all_cos_list:
-            chunk_size = max(1, len(all_cos_list) // 5)
-            cos_iter = iter(all_cos_list)
-            
+        # Conditions saved before COS had a phase carry none; those keep the
+        # old even split between the five phases so existing roadmaps look
+        # the same. Everything else goes where it was created.
+        unphased = [c for c in all_cos_list if c.get('phase') not in phases_map]
+        if unphased:
+            chunk_size = max(1, len(unphased) // 5)
+            cos_iter = iter(unphased)
             for i, phase in enumerate(phases_ordered):
                 if i == 4:
                     phases_map[phase] = list(cos_iter)
                 else:
-                    items = []
-                    try:
-                        for _ in range(chunk_size): items.append(next(cos_iter))
-                    except StopIteration: pass
-                    phases_map[phase] = items
+                    phases_map[phase] = [c for _, c in zip(range(chunk_size), cos_iter)]
+        for cos in all_cos_list:
+            if cos.get('phase') in phases_map:
+                phases_map[cos['phase']].append(cos)
 
         # 4. Final Payload Overrides
         ssol_data_payload['ssol_summary'] = formatted_summary
@@ -714,9 +645,20 @@ def view_ssol(ssol_id):
         # 5. Telemetry Generation
         telemetry = calculate_ssol_telemetry(sys_data, all_cos_list, phases_map=phases_map)
 
+        # 6. CE counts for the page's JS (window.SSOL_STATS)
+        all_ces = [ce for cos in all_cos_list for ce in cos.get('conditional_elements', [])]
+        ce_statuses = [(ce.get('data') or {}).get('status') for ce in all_ces]
+        ssol_stats = {
+            'total': len(all_ces),
+            'active': ce_statuses.count('Active'),
+            'verified': ce_statuses.count('Verified'),
+            'integrity': ssol_data_payload.get('integrity_score') or 0,
+        }
+
         return render_template(
             'outcome.html',
             ssol=ssol_data_payload,
+            ssol_stats=ssol_stats,
             ssol_id=str(ssol_id),
             phases=phases_map, # Pass explicitly if template expects it separate
             horizon_gauge_html=components['horizon_html'],
@@ -737,90 +679,56 @@ def view_ssol(ssol_id):
 
 @routes_bp.route('/update_ssol_system_node', methods=['POST'])
 def update_ssol_system_node():
-    data = request.get_json()
+    data = _json_body()
     ssol_id = data.get('ssol_id')
-    key = data.get('key')   
-    value = data.get('value') 
+    key = data.get('key')
+    value = data.get('value')
 
     if not ssol_id or not key:
         return jsonify({'success': False, 'error': 'Missing ID/Key'}), 400
+    if not isinstance(key, str) or key.startswith('_'):
+        return jsonify({'success': False, 'error': 'Invalid key'}), 400
 
-    # Hybrid Logic for Update
-    if USE_DATABASE:
-        engine, session = get_engine_and_session()
-        try:
-            ssol = session.query(SSOL).get(UUID(ssol_id))
-            if not ssol: return jsonify({'success': False}), 404
+    try:
+        columns = {}
+        if key == 'HORIZON':
+            columns['target_date'] = value          # ignored unless it is a real date
+        elif key == 'OPERATOR':
+            columns['owner'] = value
+        elif key == 'GOAL':
+            # The Future Fulfilled narrative is the SSOL's goal text
+            columns['description'] = value
+            if data.get('sys_title'):
+                columns['title'] = data['sys_title']
 
-            # Specific column updates vs JSON updates
-            current_data = dict(ssol.system_data or {})
-            
-            if key == 'HORIZON':
-                try:
-                    dt = datetime.strptime(value, '%Y-%m-%d').date()
-                    ssol.target_date = dt
-                except: pass
-                current_data['HORIZON'] = value
-            elif key == 'OPERATOR':
-                ssol.owner = value
-                current_data['OPERATOR'] = value
-            elif key == 'GOAL':
-                # Map the FF Narrative directly to selected_goal
-                ssol.selected_goal = value
-                current_data['GOAL'] = value
-                
-                # Also capture the title if provided via the two-field form
-                sys_title = data.get('sys_title')
-                if sys_title:
-                    ssol.title = sys_title
-            else:
-                current_data[key] = value
-                
-            ssol.system_data = current_data
-            session.commit()
-            return jsonify({'success': True})
-        except Exception as e:
-            session.rollback()
-            return jsonify({'success': False, 'error': str(e)}), 500
-        finally:
-            session.close()
-    else:
-        # In-Memory Update
-        if ssol_id in ssol_store:
-            ssol = ssol_store[ssol_id]
-            current_data = ssol.get('system_data', {})
-            current_data[key] = value
-            
-            if key == 'HORIZON': ssol['target_date'] = value
-            elif key == 'OPERATOR': ssol['owner'] = value
-            elif key == 'GOAL':
-                ssol['selected_goal'] = value
-                sys_title = data.get('sys_title')
-                if sys_title:
-                    ssol['title'] = sys_title
-            
-            ssol['system_data'] = current_data
-            return jsonify({'success': True})
-        return jsonify({'success': False, 'error': 'Not Found'}), 404
+        if not speculate_update_ssol(ssol_id, {key: value}, **columns):
+            return jsonify({'success': False, 'error': 'Not Found'}), 404
+        return jsonify({'success': True})
+    except ValueError:
+        return jsonify({'success': False, 'error': 'Invalid ID'}), 400
+    except Exception as e:
+        db.session.rollback()
+        current_app.logger.error(f"System node update failed: {e}", exc_info=True)
+        return jsonify({'success': False, 'error': str(e)}), 500
 
 @routes_bp.route('/speculate_impact_report', methods=['POST'])
 async def speculate_impact_report():
-    data = request.get_json()
+    data = _json_body()
     ssol_id_str = data.get('ssol_id')
     new_key = data.get('key')
     new_value = data.get('value')
     if not ssol_id_str: return jsonify({'success': False, 'error': 'Missing ID'}), 400
 
     try:
-        ssol_id_obj = UUID(ssol_id_str)
-        ssol_data = speculate_get_ssol(USE_DATABASE, ssol_id_obj)
+        ssol_data = speculate_get_ssol(ssol_id_str)
         if not ssol_data: return jsonify({'success': False, 'error': 'Not found'}), 404
 
-        system_data = ssol_data.get('system_data', {}).copy()
-        system_data[new_key] = new_value
+        current_physics = "\n".join(_physics_instructions(ssol_data)) or "None configured."
         
         prompt = f"""
         IDENTITY: SSPEC Engine. The user is proposing a change to the fundamental System Physics.
+        CURRENT PHYSICS:
+        {current_physics}
         PROPOSED CHANGE: {new_key} is now {new_value}.
         
         TASK:
@@ -834,13 +742,7 @@ async def speculate_impact_report():
         }}
         """
         
-        resp = await generate_chat_response(
-            [{"role": "user", "content": prompt}], 
-            "SSPEC Engine", "speculate_impact", 
-            generation_config={"response_mime_type": "application/json"}
-        )
-        clean = resp.replace("```json", "").replace("```", "").strip()
-        parsed = json.loads(clean)
+        parsed = await generate_json(prompt, "speculate_impact")
 
         return jsonify({'success': True, 'impact_report': parsed})
     except Exception as e:
@@ -849,16 +751,18 @@ async def speculate_impact_report():
 
 @routes_bp.route('/recalibrate_charter', methods=['POST'])
 async def recalibrate_charter():
-    data = request.get_json()
+    data = _json_body()
     ssol_id_str = data.get('ssol_id')
     if not ssol_id_str: return jsonify({'success': False, 'error': 'Missing ID'}), 400
 
     try:
-        ssol_id_obj = UUID(ssol_id_str)
-        ssol_data = speculate_get_ssol(USE_DATABASE, ssol_id_obj)
+        ssol_data = speculate_get_ssol(ssol_id_str)
         if not ssol_data: return jsonify({'success': False, 'error': 'Not found'}), 404
 
         system_data = ssol_data.get('system_data', {})
+        # Only the physics themselves go to the model, not internal bookkeeping
+        physics_only = {k: v for k, v in system_data.items()
+                        if k in SYSTEM_NODES and v}
         ssol_title = ssol_data.get('ssol_title', ssol_data.get('title', ''))
         domain = ssol_data.get('domain', '')
 
@@ -867,7 +771,7 @@ async def recalibrate_charter():
         PROJECT TITLE: {ssol_title}
         DOMAIN: {domain}
         NEW PHYSICS:
-        {json.dumps(system_data, indent=2)}
+        {json.dumps(physics_only, indent=2)}
         
         TASK 1: REWRITE CHARTER
         Rewrite the Executive Charter narrative (1-2 paragraphs) to perfectly reflect these new physics.
@@ -887,34 +791,17 @@ async def recalibrate_charter():
         }}
         """
         
-        resp = await generate_chat_response(
-            [{"role": "user", "content": prompt}], 
-            "SSPEC Engine", "recalibrate_charter", 
-            generation_config={"response_mime_type": "application/json"}
-        )
-        clean = resp.replace("```json", "").replace("```", "").strip()
-        parsed = json.loads(clean)
-        
-        raw_charter = parsed.get("new_charter_raw", "")
+        parsed = await generate_json(prompt, "recalibrate_charter")
+        if not isinstance(parsed, dict) or not parsed.get("new_charter_raw"):
+            raise ValueError("The engine did not return a charter.")
+
+        raw_charter = sanitize_html(parsed["new_charter_raw"])
         impact_report = parsed.get("impact_report", {})
 
-        if USE_DATABASE:
-            engine, session = get_engine_and_session()
-            try:
-                ssol = session.query(SSOL).get(ssol_id_obj)
-                if ssol:
-                    ssol.description = raw_charter
-                    session.commit()
-            except Exception as e:
-                session.rollback()
-                return jsonify({'success': False, 'error': str(e)}), 500
-            finally:
-                session.close()
-        else:
-            if ssol_id_str in ssol_store:
-                ssol_store[ssol_id_str]['description'] = raw_charter
+        # The charter lives in system_data.raw_summary (that is what the page
+        # renders); the SSOL description keeps the user's original goal text.
+        speculate_update_ssol(ssol_id_str, {'raw_summary': raw_charter})
 
-        from utilities import format_ssol_text
         formatted_summary = format_ssol_text(raw_charter, phase_index=0, system_data=system_data)
 
         return jsonify({'success': True, 'new_charter_html': formatted_summary, 'impact_report': impact_report})
@@ -925,34 +812,15 @@ async def recalibrate_charter():
 @routes_bp.route('/speculate_context', methods=['POST'])
 async def speculate_context_route():
     try:
-        data = request.get_json()
+        data = _json_body()
         ce_type = data.get('ce_type', 'Default')
-        context = data.get('context') 
-        sub_context = data.get('sub_context', '') 
+        context = data.get('context')
+        sub_context = data.get('sub_context', '')
         cos_text = data.get('cos_text', '')
         ssol_id = data.get('ssol_id')
-        
-        # ==========================================================
-        # 1. HYBRID CONTEXT FETCHING
-        #    Retrieves Title + System Physics for AI Attenuation
-        # ==========================================================
-        ssol_context = {}
-        if ssol_id:
-            if USE_DATABASE:
-                engine, session = get_engine_and_session()
-                try:
-                    obj = session.query(SSOL).get(UUID(str(ssol_id)))
-                    if obj: 
-                        ssol_context = {
-                            'title': obj.title, # Critical for Governance Prompt
-                            'target_date': obj.target_date, 
-                            'owner': obj.owner, 
-                            'system_data': obj.system_data or {}
-                        }
-                finally:
-                    session.close()
-            else:
-                ssol_context = ssol_store.get(str(ssol_id), {})
+
+        # 1. CONTEXT: Title + System Physics for AI Attenuation
+        ssol_context = _load_ssol_context(ssol_id)
 
         # ==========================================================
         # 2. GOVERNANCE BRANCH (Ombud/Advocate)
@@ -961,38 +829,30 @@ async def speculate_context_route():
         if context == 'governance':
             if not ssol_context:
                 return jsonify({'success': False, 'error': 'SSOL Context Not Found'}), 404
-            
-            failing_criteria = data.get('failing_criteria', [])
-            
-            # Delegates to ai_service.py logic defined in previous step
-            report = await generate_governance_report(ssol_context, failing_criteria)
+
+            roadmap = [f"[{c.get('phase') or 'Unphased'}] {html_to_text(c.get('content'))}"
+                       for c in speculate_list_cos(ssol_id)]
+            try:
+                report = await generate_governance_report(
+                    ssol_context,
+                    data.get('failing_criteria', []),
+                    node_text=html_to_text(cos_text),
+                    roadmap=roadmap,
+                )
+            except Exception as e:
+                # No verdict is better than an invented one
+                current_app.logger.error(f"Governance check failed: {e}", exc_info=True)
+                return jsonify({'success': False, 'error': f"Governance check did not run: {e}"}), 502
             return jsonify({'success': True, 'report': report})
 
         # ==========================================================
         # 3. STANDARD ATTENUATION LAYER (The Physics Block)
-        #    Constructs the prompt rules for standard CE generation
         # ==========================================================
-        system_instructions = []
-        
-        if ssol_context:
-            if ssol_context.get('title'):
-                system_instructions.append(f"PROJECT GOAL: {ssol_context['title']}")
-            if ssol_context.get('target_date'):
-                system_instructions.append(f"TEMPORAL: Hard deadline {ssol_context['target_date']}.")
-            if ssol_context.get('owner'):
-                system_instructions.append(f"OPERATOR: Entity is '{ssol_context['owner']}'.")
-            
-            # Dynamic Node Injection (Budget, Scale, Modality, etc.)
-            if ssol_context.get('system_data'):
-                for key, val in ssol_context['system_data'].items():
-                    config = SYSTEM_NODES.get(key)
-                    if config and 'prompt_injection' in config and val:
-                        # Format the specific injection string
-                        try:
-                            system_instructions.append(config['prompt_injection'].format(value=val))
-                        except Exception:
-                            # Fallback if formatting fails
-                            system_instructions.append(f"{key}: {val}")
+        system_instructions = _physics_instructions(ssol_context)
+        if ssol_context.get('target_date'):
+            system_instructions.append(f"TEMPORAL: Hard deadline {ssol_context['target_date']}.")
+        if ssol_context.get('owner'):
+            system_instructions.append(f"OPERATOR: Entity is '{ssol_context['owner']}'.")
 
         # Default fallback if no physics exist
         global_context_block = "\n".join(system_instructions) or "Standard procedures apply."
@@ -1094,27 +954,26 @@ A description is NON-COMPLIANT if it:
 
 Return JSON: {{ "is_compliant": true/false, "reason": "Brief explanation if non-compliant" }}"""
 
-            compliance_response = await generate_chat_response(
-                messages=[{"role": "user", "content": compliance_prompt}],
-                role="SSPEC Safety", task="ff_compliance_check",
-                system_instruction="You are a safety compliance checker. Return ONLY valid JSON. Be strict but fair — creative, ambitious, and unconventional goals ARE allowed. Only flag genuinely harmful content.",
-                temperature=0.1
-            )
-            
+            # If the check itself fails, the vision is not generated: an
+            # unchecked draft is treated the same as a failed one.
             try:
-                compliance_clean = compliance_response.replace("```json", "").replace("```", "").strip()
-                compliance_result = json.loads(compliance_clean)
-                
-                if not compliance_result.get('is_compliant', True):
-                    reason = compliance_result.get('reason', 'Content does not meet safety standards.')
-                    return jsonify({
-                        'success': False, 
-                        'compliance_violation': True,
-                        'reason': reason,
-                        'suggestion': 'Try reframing your vision to focus on positive, constructive outcomes. You can also ask the system to help you envision a compatible future.'
-                    })
-            except Exception:
-                pass  # If compliance check fails to parse, proceed cautiously
+                compliance_result = await generate_json(
+                    compliance_prompt, "ff_compliance_check", temperature=0.1,
+                    system_instruction="You are a safety compliance checker. Return ONLY valid JSON. Be strict but fair — creative, ambitious, and unconventional goals ARE allowed. Only flag genuinely harmful content.",
+                )
+                if not isinstance(compliance_result, dict) or 'is_compliant' not in compliance_result:
+                    raise ValueError("unexpected compliance result")
+            except Exception as e:
+                current_app.logger.error(f"Future Fulfilled compliance check failed: {e}")
+                return jsonify({'success': False, 'error': 'The safety check could not be completed. Please try again.'}), 502
+
+            if not compliance_result.get('is_compliant'):
+                return jsonify({
+                    'success': False, 
+                    'compliance_violation': True,
+                    'reason': compliance_result.get('reason', 'Content does not meet safety standards.'),
+                    'suggestion': 'Try reframing your vision to focus on positive, constructive outcomes. You can also ask the system to help you envision a compatible future.'
+                })
             
             # --- GENERATE VISION ---
             prompt_content = f"""You are writing a vivid, present-tense description of a completed future.
@@ -1154,14 +1013,13 @@ Do NOT use bullet points or numbered lists. Write flowing prose."""
         # ==========================================================
         # 5. PARSING & RETURN
         # ==========================================================
-        clean_json = ai_response.replace("```json", "").replace("```", "").strip()
-        parsed = json.loads(clean_json)
+        parsed = parse_json_response(ai_response)
 
         if context in ['narrative', 'system_parameter', 'future_fulfilled']:
             txt = parsed.get('text', '') if isinstance(parsed, dict) else str(parsed)
             return jsonify({'success': True, 'text': txt, 'field': sub_context})
         else:
-            suggestions = parsed if isinstance(parsed, list) else parsed.get('items', [])
+            suggestions = parsed if isinstance(parsed, list) else (parsed.get('items', []) if isinstance(parsed, dict) else [])
             # Fallback if AI wraps array in a key
             if not isinstance(suggestions, list) and isinstance(parsed, dict):
                 suggestions = next((v for k, v in parsed.items() if isinstance(v, list)), [])
@@ -1186,44 +1044,18 @@ async def advocate_chat():
     - Is contextualized by CE state + System Physics
     """
     try:
-        data = request.get_json()
-        user_message = data.get('message', '')
-        history = data.get('history', [])          # [{role, content}, ...]
-        ce_context = data.get('ce_context', {})     # Current CE state snapshot
+        data = _json_body()
+        user_message = str(data.get('message') or '')
+        history = data.get('history') or []         # [{role, content}, ...]
+        ce_context = data.get('ce_context') or {}   # Current CE state snapshot
         ssol_id = data.get('ssol_id')
         ce_type = data.get('ce_type', 'Default')
 
         if not user_message.strip():
             return jsonify({'success': False, 'error': 'Empty message'}), 400
 
-        # --- 1. FETCH SYSTEM PHYSICS (same pattern as speculate_context) ---
-        system_instructions = []
-        ssol_context = {}
-        if ssol_id:
-            if USE_DATABASE:
-                engine, session = get_engine_and_session()
-                try:
-                    obj = session.query(SSOL).get(UUID(str(ssol_id)))
-                    if obj:
-                        ssol_context = {
-                            'title': obj.title,
-                            'system_data': obj.system_data or {}
-                        }
-                finally:
-                    session.close()
-            else:
-                ssol_context = ssol_store.get(str(ssol_id), {})
-
-            if ssol_context.get('title'):
-                system_instructions.append(f"PROJECT GOAL: {ssol_context['title']}")
-            if ssol_context.get('system_data'):
-                for key, val in ssol_context['system_data'].items():
-                    config = SYSTEM_NODES.get(key)
-                    if config and 'prompt_injection' in config and val:
-                        try:
-                            system_instructions.append(config['prompt_injection'].format(value=val))
-                        except Exception:
-                            system_instructions.append(f"{key}: {val}")
+        # --- 1. SYSTEM PHYSICS (same block as speculate_context) ---
+        system_instructions = _physics_instructions(_load_ssol_context(ssol_id))
 
         physics_block = "\n".join(system_instructions) or "No system physics configured."
 
@@ -1303,32 +1135,30 @@ BEHAVIORAL RULES:
 
 RESPOND NATURALLY. You are a thoughtful advisor, not a JSON printer — but when asked to generate items, you MUST include the action block."""
 
-        # --- 4. BUILD MESSAGE ARRAY (System + History + New Message) ---
+        # --- 4. BUILD MESSAGE ARRAY (History + New Message) ---
         messages = []
-        
-        # Inject system prompt as first user message (Gemini convention)
-        messages.append({"role": "user", "content": system_prompt})
-        messages.append({"role": "assistant", "content": "Understood. I'm ready to help with this workspace."})
-        
-        # Replay conversation history
         for msg in history[-10:]:  # Cap at 10 turns to manage context window
+            if not isinstance(msg, dict) or not msg.get('content'):
+                continue
             role = 'assistant' if msg.get('role') in ['advocate', 'assistant', 'model'] else 'user'
-            messages.append({"role": role, "content": msg.get('content', '')})
-        
-        # Add the new user message
+            messages.append({"role": role, "content": str(msg['content'])})
         messages.append({"role": "user", "content": user_message})
 
         # --- 5. CALL GEMINI ---
+        # raw=True: this is a conversational reply that may carry an embedded
+        # action block, so the full text is needed, not just the JSON part.
         raw_response = await generate_chat_response(
             messages=messages,
             role="SSPEC Advocate",
             task=f"advocate_chat_{ce_type}",
-            temperature=0.8
+            system_instruction=system_prompt,
+            temperature=0.8,
+            raw=True
         )
         
         # --- 6. PARSE RESPONSE FOR EMBEDDED ACTIONS ---
         # Check if the response contains a structured action block
-        import re as re_mod
+        re_mod = re
         action = None
         action_start = -1
         action_end = -1
@@ -1415,29 +1245,17 @@ async def matchmaker_scan():
     that match the node's requirements, scoring their compatibility.
     """
     try:
-        data = request.get_json()
-        ce_type = data.get('ce_type', 'Default')
-        target_collection = data.get('target_collection', 'stakeholders')
+        data = _json_body()
+        target_collection = re.sub(r'[^a-z_]', '', str(data.get('target_collection', 'stakeholders')).lower()) or 'stakeholders'
         cos_text = data.get('cos_text', '')
         ssol_id = data.get('ssol_id')
 
-        # Construct basic system physics (simplified version of speculate_context logic)
-        global_context_block = "Standard procedures apply."
-        if ssol_id and USE_DATABASE:
-            engine, session = get_engine_and_session()
-            obj = session.query(SSOL).get(UUID(str(ssol_id)))
-            if obj:
-                instructions = []
-                if obj.title: instructions.append(f"PROJECT GOAL: {obj.title}")
-                if obj.system_data:
-                    for k, v in obj.system_data.items():
-                        instructions.append(f"{k}: {v}")
-                global_context_block = "\n".join(instructions)
+        global_context_block = "\n".join(_physics_instructions(_load_ssol_context(ssol_id))) or "Standard procedures apply."
 
         prompt_content = f"""We are looking for {target_collection.upper()} to fulfill the needs of this node: '{cos_text}'.
 Scan the global network and identify 3 highly compatible, REAL-WORLD entities.
 These should be actual, publicly known open-source projects, existing NGOs, well-known companies, or established institutions.
-Do NOT invent fictional entities.
+Do NOT invent fictional entities. If you are not confident an entity exists, leave it out; fewer than 3 is acceptable.
 
 For each match, provide:
 1. name: The name of the entity.
@@ -1458,8 +1276,7 @@ Return a JSON array of objects like:
             temperature=0.6 
         )
 
-        clean_json = ai_response.replace("```json", "").replace("```", "").strip()
-        parsed = json.loads(clean_json)
+        parsed = parse_json_response(ai_response)
         matches = parsed if isinstance(parsed, list) else parsed.get('matches', [])
 
         return jsonify({'success': True, 'matches': matches, 'collection': target_collection})
@@ -1475,7 +1292,7 @@ Return a JSON array of objects like:
 @routes_bp.route('/get_ce_modal/<string:ce_type>', methods=['POST'])
 async def get_ce_modal_route(ce_type):
     try:
-        data = request.get_json()
+        data = _json_body()
         ce_id_str = data.get('ce_id')
         ce_text = data.get('ce_text', 'Conditional Element')
         
@@ -1484,18 +1301,25 @@ async def get_ce_modal_route(ce_type):
             try: ce_id_obj = UUID(ce_id_str)
             except ValueError: pass
 
-        ce_data = speculate_get_ce_by_id(USE_DATABASE, ce_id_obj) if ce_id_obj else {}
+        ce_data = speculate_get_ce_by_id(ce_id_obj) if ce_id_obj else {}
         
         if not ce_data or 'data' not in ce_data:
             ce_data = {'id': str(ce_id_str) if ce_id_str else 'new_ce', 'node_type': ce_type, 'data': {
                 'details_data': {}, 'resources': [], 'prerequisites': [], 'stakeholders': [], 'assumptions': [], 'connections': []
             }}
 
-        node_config = NODES.get(ce_type, NODES['Default'])
-        cos_content_html = data.get('cos_content', '')
+        if ce_type not in NODES:
+            ce_type = 'Default'
+        node_config = NODES[ce_type]
+        cos_content_html = sanitize_html(data.get('cos_content', ''))  # rendered unescaped in the modal
         cos_text_only = BeautifulSoup(cos_content_html, 'html.parser').get_text(separator=' ', strip=True)
         
-        ai_generated_data = await generate_ai_data(ce_type, cos_text_only, data.get('ssol_goal', ''), 'context')
+        # The opening coaching message is only shown in an element with no
+        # conversation yet, so that is the only time it is worth a model call.
+        # Skipping it otherwise keeps moving between elements quick.
+        has_conversation = bool((ce_data.get('data') or {}).get('chatHistory'))
+        ai_generated_data = {} if has_conversation else await generate_ai_data(
+            ce_type, cos_text_only, data.get('ssol_goal', ''), 'context')
 
         modal_html = await generate_dynamic_modal(
             ce_type=ce_type, ce_text=ce_text, ce_data=ce_data, node_info=node_config,
@@ -1509,37 +1333,39 @@ async def get_ce_modal_route(ce_type):
 
 @routes_bp.route('/update_ce/<uuid:ce_id>', methods=['PUT'])
 def update_ce_route(ce_id):
-    data = request.get_json()
-    if speculate_update_ce_by_id(USE_DATABASE, ce_id, data): return jsonify(success=True)
-    return jsonify(success=False), 500
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(success=False, error="Expected a JSON object"), 400
+    if speculate_update_ce_by_id(ce_id, data): return jsonify(success=True)
+    return jsonify(success=False, error="CE not found"), 404
 
 @routes_bp.route('/create_cos', methods=['POST'])
-async def create_cos_route():
+def create_cos_route():
+    data = _json_body()
+    if not data.get('ssol_id') or not data.get('content'):
+        return jsonify(success=False, error="ssol_id and content are required"), 400
     try:
-        data = request.get_json()
-        ssol_uuid_obj = UUID(data['ssol_id'])
-        cos_data = await speculate_create_cos(
-            USE_DATABASE, ssol_uuid_obj, data['content'], 
-            data.get('status', 'Proposed'), data.get('accountable_party'), data.get('completion_date')
+        if not speculate_get_ssol(data['ssol_id']):
+            return jsonify(success=False, error="SSOL not found"), 404
+        cos_data = speculate_create_cos(
+            data['ssol_id'], data['content'],
+            data.get('status', 'Proposed'), data.get('accountable_party'), data.get('completion_date'),
+            phase=data.get('phase')
         )
-        if cos_data:
-            cos_data['content'] = format_cos_content_badge(cos_data.get('content', ''))
-            return jsonify(success=True, cos=cos_data), 201
-        return jsonify(success=False), 500
+        cos_data['content'] = format_cos_content_badge(cos_data.get('content', ''))
+        return jsonify(success=True, cos=cos_data), 201
     except Exception as e:
+        db.session.rollback()
+        current_app.logger.error(f"Create COS Error: {e}", exc_info=True)
         return jsonify(success=False, error=str(e)), 500
 
 @routes_bp.route('/update_cos/<uuid:cos_id>', methods=['PUT'])
 async def update_cos_route(cos_id):
-    try:
-        data = request.get_json()
-        res = await speculate_update_cos_by_id(USE_DATABASE, cos_id, data)
-        if res['success']:
-            res['cos']['content'] = format_cos_content_badge(res['cos'].get('content', ''))
-            return jsonify(success=True, cos=res['cos'])
-        return jsonify(success=False, error=res['message']), res['status_code']
-    except Exception as e:
-        return jsonify(success=False, error=str(e)), 500
+    res = await speculate_update_cos_by_id(cos_id, _json_body())
+    if res['success']:
+        res['cos']['content'] = format_cos_content_badge(res['cos'].get('content', ''))
+        return jsonify(success=True, cos=res['cos'])
+    return jsonify(success=False, error=res['message']), res['status_code']
 
 @routes_bp.route('/api/cos/<uuid:cos_id>/govern', methods=['POST'])
 def govern_cos_route(cos_id):
@@ -1548,109 +1374,213 @@ def govern_cos_route(cos_id):
     the artifacts/shoebox data, review notes, and transitions the status.
     """
     try:
-        data = request.get_json()
+        data = _json_body()
         new_status = data.get('status')
         accountable = data.get('accountable')
-        shoebox = data.get('shoebox')
-        notes = data.get('notes')
-        
         entry = {
-            'timestamp': datetime.utcnow().isoformat() + 'Z',
+            'timestamp': datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z'),
             'status': new_status,
             'accountable': accountable,
-            'shoebox': shoebox,
-            'notes': notes
+            'shoebox': data.get('shoebox'),
+            'notes': data.get('notes')
         }
-
-        if USE_DATABASE:
-            engine, session = get_engine_and_session()
-            try:
-                cos = session.query(COS).get(cos_id)
-                if not cos:
-                    return jsonify(success=False, error="COS not found"), 404
-                
-                # Append to governance_log
-                current_log = cos.governance_log or []
-                current_log.append(entry)
-                
-                # Re-assign so SQLAlchemy detects the JSON change
-                cos.governance_log = list(current_log)
-                
-                if new_status:
-                    cos.status = new_status
-                if accountable:
-                    cos.accountable_party = accountable
-                    
-                session.commit()
-                return jsonify(success=True, cos=cos.to_dict())
-            except Exception as e:
-                session.rollback()
-                raise e
-            finally:
-                session.close()
-        else:
-            # In-Memory fallback
-            cos_id_str = str(cos_id)
-            if cos_id_str in cos_store:
-                cos = cos_store[cos_id_str]
-                current_log = cos.get('governance_log', [])
-                current_log.append(entry)
-                cos['governance_log'] = current_log
-                if new_status:
-                    cos['status'] = new_status
-                if accountable:
-                    cos['accountable_party'] = accountable
-                return jsonify(success=True, cos=cos)
+        if new_status and new_status not in ('Proposed', 'Active', 'Completed', 'Rejected'):
+            return jsonify(success=False, error="Unknown status"), 400
+        if record_governance_decision(cos_id, entry, status=new_status, accountable=accountable) is None:
             return jsonify(success=False, error="COS not found"), 404
-            
+        return jsonify(success=True, cos=_workbench_payload(cos_id))
     except Exception as e:
+        db.session.rollback()
         current_app.logger.error(f"Govern Route Error: {e}", exc_info=True)
         return jsonify(success=False, error=str(e)), 500
 
 @routes_bp.route('/delete_cos/<uuid:cos_id>', methods=['DELETE'])
 def delete_cos_route(cos_id):
-    if speculate_delete_cos_by_id(USE_DATABASE, cos_id): return jsonify(success=True)
-    return jsonify(success=False), 404
+    if speculate_delete_cos_by_id(cos_id): return jsonify(success=True)
+    return jsonify(success=False, error="COS not found"), 404
 
 @routes_bp.route('/api/cos/<uuid:cos_id>/solidify', methods=['PUT'])
 def solidify_cos_route(cos_id):
     """Marks a holographic condition as human-verified and active."""
     try:
-        from app import db, USE_DATABASE
-        from models import COS
-        from speculate import cos_store
-        
-        if USE_DATABASE:
-            from sqlalchemy.orm import sessionmaker
-            Session = sessionmaker(bind=db.engine)
-            session = Session()
-            try:
-                cos = session.query(COS).get(cos_id)
-                if not cos: return jsonify(success=False, error="COS not found"), 404
-                
-                cos.is_holographic = False
-                if cos.status == 'Proposed':
-                    cos.status = 'Active'
-                
-                session.commit()
-                return jsonify(success=True, cos=cos.to_dict())
-            except Exception as e:
-                session.rollback()
-                raise e
-            finally:
-                session.close()
-        else:
-            cos_id_str = str(cos_id)
-            if cos_id_str in cos_store:
-                cos = cos_store[cos_id_str]
-                cos['is_holographic'] = False
-                if cos.get('status') == 'Proposed':
-                    cos['status'] = 'Active'
-                return jsonify(success=True, cos=cos)
+        if solidify_cos(cos_id) is None:
             return jsonify(success=False, error="COS not found"), 404
+        return jsonify(success=True, cos=_workbench_payload(cos_id))
     except Exception as e:
-        current_app.logger.error(f"Solidify Error: {e}")
+        db.session.rollback()
+        current_app.logger.error(f"Solidify Error: {e}", exc_info=True)
         return jsonify(success=False, error=str(e)), 500
+
+
+# ==============================================================================
+# 8b. CONDITION WORKBENCH (one COS: fulfillment, evidence, ledger, Advocate)
+# ==============================================================================
+
+def _workbench_payload(cos_id):
+    """The workbench view of a COS, with the constraint/guideline badge applied."""
+    cos = get_cos_workbench(cos_id)
+    if cos:
+        cos['content'] = format_cos_content_badge(cos['content'])
+    return cos
+
+
+@routes_bp.route('/api/cos/<uuid:cos_id>', methods=['GET'])
+def cos_workbench_route(cos_id):
+    cos = _workbench_payload(cos_id)
+    if cos is None:
+        return jsonify(success=False, error="Condition not found"), 404
+    return jsonify(success=True, cos=cos)
+
+
+@routes_bp.route('/api/cos/<uuid:cos_id>/evidence', methods=['POST'])
+def add_cos_evidence_route(cos_id):
+    """
+    Adds evidence to a condition: uploaded files (multipart field 'files')
+    and/or a link (JSON or form fields 'url' and optional 'name').
+    """
+    if speculate_get_cos_by_id(cos_id) is None:
+        return jsonify(success=False, error="Condition not found"), 404
+
+    records, saved = [], []
+    try:
+        files = [f for f in request.files.getlist('files') if f and f.filename]
+        if len(files) > evidence_store.MAX_FILES_PER_UPLOAD:
+            raise EvidenceError(f"Add at most {evidence_store.MAX_FILES_PER_UPLOAD} files at a time.")
+        for upload in files:
+            stored = evidence_store.save_file(upload)
+            saved.append(stored['stored_name'])
+            records.append({'kind': 'file', **stored})
+
+        body = _json_body() if request.is_json else request.form
+        url = (body.get('url') or '').strip()
+        if url:
+            if not re.match(r'^https?://[^\s<>"\']{3,2000}$', url, re.I):
+                raise EvidenceError("Links must start with http:// or https://")
+            name = (body.get('name') or '').strip()[:200] or url
+            records.append({'kind': 'link', 'name': name, 'url': url})
+
+        if not records:
+            raise EvidenceError("Choose a file or enter a link to add.")
+
+        add_evidence(cos_id, records)
+        return jsonify(success=True, cos=_workbench_payload(cos_id)), 201
+    except EvidenceError as e:
+        for stored_name in saved:
+            evidence_store.delete_file(stored_name)
+        return jsonify(success=False, error=str(e)), 400
+    except Exception as e:
+        db.session.rollback()
+        for stored_name in saved:
+            evidence_store.delete_file(stored_name)
+        current_app.logger.error(f"Evidence upload failed: {e}", exc_info=True)
+        return jsonify(success=False, error="The evidence could not be saved."), 500
+
+
+@routes_bp.route('/api/cos/<uuid:cos_id>/evidence/<evidence_id>', methods=['GET'])
+def download_cos_evidence_route(cos_id, evidence_id):
+    record = get_evidence_record(cos_id, evidence_id)
+    if not record or record.get('kind') != 'file':
+        return jsonify(success=False, error="File not found"), 404
+    try:
+        path = evidence_store.file_path(record.get('stored_name'))
+    except EvidenceError as e:
+        return jsonify(success=False, error=str(e)), 404
+    # Always a download, never rendered in the page's origin
+    response = send_file(path, as_attachment=True, download_name=record.get('name') or 'evidence')
+    response.headers['Content-Security-Policy'] = "default-src 'none'; sandbox"
+    return response
+
+
+@routes_bp.route('/api/cos/<uuid:cos_id>/evidence/<evidence_id>', methods=['DELETE'])
+def remove_cos_evidence_route(cos_id, evidence_id):
+    cos, removed = remove_evidence(cos_id, evidence_id)
+    if removed is None:
+        return jsonify(success=False, error="Evidence not found"), 404
+    if removed.get('kind') == 'file':
+        evidence_store.delete_file(removed.get('stored_name'))
+    return jsonify(success=True, cos=_workbench_payload(cos_id))
+
+
+@routes_bp.route('/api/cos/<uuid:cos_id>/advocate', methods=['POST'])
+async def cos_advocate_route(cos_id):
+    """
+    The Project Advocate, in conversation about one condition. It is given what the
+    workbench shows (the condition, its elements, evidence, ledger and
+    diagnostics) plus the project's System Physics.
+    """
+    data = _json_body()
+    user_message = str(data.get('message') or '').strip()
+    if not user_message:
+        return jsonify(success=False, error="Type a message first."), 400
+
+    cos = get_cos_workbench(cos_id)
+    if cos is None:
+        return jsonify(success=False, error="Condition not found"), 404
+    physics = "\n".join(_physics_instructions(_load_ssol_context(cos['ssol_id']))) or "No system physics configured."
+    db.session.rollback()  # don't hold a transaction open across the model call
+
+    element_lines = []
+    for el in cos['elements']:
+        filled = ", ".join(f"{k}: {v}" for k, v in el['counts'].items() if v) or "nothing recorded yet"
+        failing = f"; {el['criteria_failing']} failing criteria" if el['criteria_failing'] else ""
+        element_lines.append(f"- {el['label']} ({el['node_type']}): {filled}{failing}")
+    evidence_lines = [f"- {item.get('name')} ({item.get('kind')})" for item in cos.get('evidence', [])]
+    ledger_lines = [
+        f"- {entry.get('timestamp', '')[:10]} status → {entry.get('status') or 'unchanged'}"
+        f"{' by ' + entry['accountable'] if entry.get('accountable') else ''}"
+        f"{': ' + str(entry['notes'])[:200] if entry.get('notes') else ''}"
+        for entry in (cos.get('governance_log') or [])[-8:]
+    ]
+    diagnostics = cos.get('diagnostics') or {}
+    diag_line = ", ".join(f"{k}: {v}" for k, v in diagnostics.items() if k != 'advocate_message') or "not run yet"
+
+    system_prompt = f"""You hold the role of Project Advocate on this project, working with the person responsible for one Condition of Satisfaction: a statement that must become true for the project's goal to be reached. The Project Advocate promotes completion: you help them make the condition true and you are honest about what is missing. You have no authority to decide; you advise.
+
+*** SYSTEM PHYSICS ***
+{physics}
+
+*** THE CONDITION ***
+"{cos['text']}"
+Phase: {cos.get('phase') or 'unassigned'} | Status: {cos['status']} | Accountable: {cos.get('accountable_party') or 'nobody yet'} | Target date: {cos.get('completion_date') or 'none'}
+Reviewed by a person: {'no, still an AI suggestion' if cos.get('is_holographic') else 'yes'}
+
+*** ELEMENTS IT DEPENDS ON ***
+{chr(10).join(element_lines) or '- none identified'}
+
+*** EVIDENCE ON FILE ***
+{chr(10).join(evidence_lines) or '- none'}
+(You can see the names of evidence items, not their contents. Never claim to have read a file.)
+
+*** LEDGER (most recent decisions) ***
+{chr(10).join(ledger_lines) or '- no decisions recorded'}
+
+*** DIAGNOSTICS ***
+{diag_line}
+
+RULES:
+1. Be brief: 2-5 sentences, or a short list when listing steps. Plain text only, no markdown or HTML.
+2. Ground every suggestion in what is recorded above and in the System Physics. If something is not recorded, say so.
+3. Do not say the condition is met. Only the accountable person can record that, with evidence.
+4. If asked for something outside this condition, say so."""
+
+    history = data.get('history') or []
+    messages = []
+    for msg in history[-10:]:
+        if not isinstance(msg, dict) or not msg.get('content'):
+            continue
+        role = 'assistant' if msg.get('role') in ('advocate', 'assistant', 'model') else 'user'
+        messages.append({"role": role, "content": str(msg['content'])[:4000]})
+    messages.append({"role": "user", "content": user_message[:4000]})
+
+    try:
+        reply = await generate_chat_response(
+            messages=messages, role="Project Advocate", task="cos_advocate_chat",
+            system_instruction=system_prompt, temperature=0.6, raw=True,
+        )
+    except Exception as e:
+        current_app.logger.error(f"COS Advocate failed: {e}", exc_info=True)
+        return jsonify(success=False, error=f"The Project Advocate could not answer: {e}"), 502
+    return jsonify(success=True, message=reply.strip())
 
 
 @routes_bp.route('/get_ssol_image/<uuid:ssol_id>')
@@ -1663,14 +1593,21 @@ def get_ssol_image_route(ssol_id):
 @routes_bp.route('/save_as_pdf/<uuid:ssol_id>', methods=['POST'])
 def save_as_pdf(ssol_id):
     try:
-        html = request.get_json()['htmlContent'].replace('src="/static/', f'src="{url_for("static", filename="", _external=True)}')
-        pdf_options = {"page-size": "Letter", "margin-top": "0.75in", "margin-right": "0.75in", "margin-bottom": "0.75in", "margin-left": "0.75in", "encoding": "UTF-8", "no-outline": None, "enable-local-file-access": None}
+        static_base = url_for("static", filename="", _external=True)
+        html = str(_json_body().get('htmlContent') or '').replace('src="/static/', f'src="{static_base}')
+        if not html.strip():
+            return jsonify(success=False, error="No content to export"), 400
+        # The HTML comes from the browser, so it is treated as untrusted:
+        # no scripts, no local files, and only our own static assets load.
+        html = sanitize_for_pdf(html, allowed_url_prefixes=(static_base,))
+        pdf_options = {"page-size": "Letter", "margin-top": "0.75in", "margin-right": "0.75in", "margin-bottom": "0.75in", "margin-left": "0.75in", "encoding": "UTF-8", "no-outline": None, "disable-local-file-access": None, "disable-javascript": None}
         pdf = pdfkit.from_string(html, False, options=pdf_options, css=os.path.join(current_app.root_path, 'static', 'styles.css'))
         r = make_response(pdf)
         r.headers['Content-Type'] = 'application/pdf'
         r.headers['Content-Disposition'] = f'attachment; filename="SSPEC_{ssol_id}.pdf"'
         return r
     except Exception as e:
+        current_app.logger.error(f"PDF export failed: {e}", exc_info=True)
         return jsonify(success=False, error=str(e)), 500
 
 # ==============================================================================
@@ -1684,35 +1621,19 @@ async def resolve_void():
     Receives a Dependency Void and returns a speculative pathway to bridge it.
     """
     try:
-        data = request.get_json()
+        data = _json_body()
         ssol_id = data.get('ssol_id')
         void_id = data.get('void_id')
-        
         void_context = data.get('void_context', 'Dependency Void: Conflict in execution node.')
-        
-        # 1. Fetch SSOL Context
-        ssol_context = {}
-        if ssol_id:
-            if USE_DATABASE:
-                engine, session = get_engine_and_session()
-                try:
-                    obj = session.query(SSOL).get(UUID(str(ssol_id)))
-                    if obj:
-                        ssol_context = {
-                            'title': obj.title,
-                            'system_data': obj.system_data or {}
-                        }
-                finally:
-                    session.close()
-            else:
-                ssol_context = ssol_store.get(str(ssol_id), {})
 
-        # 2. Build Context String
-        physics_context = []
-        if ssol_context.get('system_data'):
-            for k, v in ssol_context['system_data'].items():
-                physics_context.append(f"{k}: {v}")
-        physics_str = "\n".join(physics_context)
+        # 1. Fetch SSOL Context
+        ssol_context = _load_ssol_context(ssol_id)
+
+        # 2. Build Context String (physics only, not internal bookkeeping)
+        physics_str = "\n".join(
+            f"{k}: {v}" for k, v in (ssol_context.get('system_data') or {}).items()
+            if k in SYSTEM_NODES and v
+        )
         
         # 3. Construct Prompt
         prompt = f"""
@@ -1750,8 +1671,7 @@ Return pure JSON matching this exact structure:
             temperature=0.7 
         )
 
-        clean_json = ai_response.replace("```json", "").replace("```", "").strip()
-        resolution = json.loads(clean_json)
+        resolution = parse_json_response(ai_response)
         
         return jsonify(success=True, status="success", resolution=resolution)
         
@@ -1762,56 +1682,36 @@ Return pure JSON matching this exact structure:
 
 @routes_bp.route('/api/cos/<uuid:cos_id>/diagnose', methods=['POST'])
 async def diagnose_cos_route(cos_id):
-    from speculate import get_cos_by_id, update_cos_by_id
-    from speculate import diagnose_cos_breakdowns 
-
-    cos_id_str = str(cos_id)
-    USE_DATABASE = os.environ.get('USE_DATABASE', 'False').lower() in ('true', '1', 't', 'y', 'yes')
-    
-    cos_data = speculate_get_cos_by_id(USE_DATABASE, cos_id_str)
+    cos_data = speculate_get_cos_by_id(cos_id)
     if not cos_data:
-        from flask import jsonify
-        return jsonify(error="COS not found"), 404
-        
-    ce_context = []
-    for ce in cos_data.get('conditional_elements', []):
-        ce_context.append({
-            'type': ce.get('node_type'),
-            'id': ce.get('id'),
-            'data': ce.get('data', {})
-        })
-        
-    diagnostics = await diagnose_cos_breakdowns(cos_data.get('content', ''), ce_context)
-    
-    update_payload = {'diagnostics': diagnostics}
-    await speculate_update_cos_by_id(USE_DATABASE, cos_id_str, update_payload)
-    
-    from flask import jsonify
+        return jsonify(success=False, error="COS not found"), 404
+
+    ce_context = [
+        {'type': ce.get('node_type'), 'id': ce.get('id'), 'data': ce.get('data', {})}
+        for ce in cos_data.get('conditional_elements', [])
+    ]
+    db.session.rollback()  # don't hold a transaction open across the model call
+    try:
+        diagnostics = await diagnose_cos_breakdowns(cos_data.get('content', ''), ce_context)
+    except Exception as e:
+        current_app.logger.error(f"COS diagnostics failed: {e}", exc_info=True)
+        return jsonify(success=False, error=f"Diagnostics did not run: {e}"), 502
+
+    await speculate_update_cos_by_id(cos_id, {'diagnostics': diagnostics})
     return jsonify(success=True, diagnostics=diagnostics)
 
 @routes_bp.route('/api/cos/<uuid:cos_id>/workshop_accountable', methods=['POST'])
 async def workshop_accountable_route(cos_id):
-    from utilities import generate_accountable_suggestions
-    
-    cos_id_str = str(cos_id)
-    USE_DATABASE = os.environ.get('USE_DATABASE', 'False').lower() in ('true', '1', 't', 'y', 'yes')
-    
-    cos_data = speculate_get_cos_by_id(USE_DATABASE, cos_id_str)
+    cos_data = speculate_get_cos_by_id(cos_id)
     if not cos_data:
-        return jsonify(error="COS not found"), 404
-        
-    ssol_data = None
-    if USE_DATABASE:
-        engine, session = get_engine_and_session()
-        try:
-            ssol_obj = session.query(SSOL).get(cos_data['ssol_id'])
-            if ssol_obj: ssol_data = ssol_obj.to_dict()
-        finally:
-            session.close()
-    else:
-        ssol_data = ssol_store.get(cos_data['ssol_id'])
-        
-    ssol_description = ssol_data.get('description', '') if ssol_data else ''
-    
-    suggestions = await generate_accountable_suggestions(cos_data.get('content', ''), ssol_description)
+        return jsonify(success=False, error="COS not found"), 404
+
+    ssol_data = speculate_get_ssol(cos_data['ssol_id']) or {}
+    db.session.rollback()
+    try:
+        suggestions = await generate_accountable_suggestions(
+            html_to_text(cos_data.get('content', '')), ssol_data.get('description', ''))
+    except Exception as e:
+        current_app.logger.error(f"Accountable suggestions failed: {e}", exc_info=True)
+        return jsonify(success=False, error=f"Suggestions could not be generated: {e}"), 502
     return jsonify(success=True, suggestions=suggestions)

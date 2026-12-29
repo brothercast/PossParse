@@ -3,10 +3,13 @@ import os
 import sys
 import logging
 import asyncio
+import secrets
+import subprocess
 from datetime import datetime
-from flask import Flask
-from flask_migrate import Migrate
-from sqlalchemy import text
+from urllib.parse import urlparse
+from flask import Flask, request, jsonify
+from flask_migrate import Migrate, stamp
+from sqlalchemy import inspect
 from dotenv import load_dotenv
 from rich.console import Console
 from rich.panel import Panel
@@ -70,31 +73,92 @@ werkzeug_logger.setLevel(logging.WARNING)
 # ----------------------
 app = Flask(__name__)
 migrate = Migrate()
-app.secret_key = os.environ.get('SECRET_KEY', 'a_very_secret_default_key')
-USE_DATABASE = os.environ.get('USE_DATABASE', 'False').lower() in ('true', '1', 't', 'y', 'yes')
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    return os.environ.get(name, str(default)).lower() in ('true', '1', 't', 'y', 'yes')
+
+DEBUG_MODE = _env_flag('FLASK_DEBUG')
+
+# Sessions and flash messages are signed with this key. Without one set in the
+# environment a random key is generated, which works but signs everyone out on
+# restart and cannot be shared between workers.
+app.secret_key = os.environ.get('SECRET_KEY')
+if not app.secret_key:
+    app.secret_key = secrets.token_hex(32)
+    logger.warning("[warning]SECRET_KEY is not set; using a temporary key for this run.[/warning]")
+
+app.config['MAX_CONTENT_LENGTH'] = 25 * 1024 * 1024  # JSON, form posts and evidence uploads
 
 # ----------------------
-# Database setup & auto-migrations
+# Database
 # ----------------------
+# One storage path: SQLAlchemy everywhere. Set SQLALCHEMY_DATABASE_URI (or
+# DATABASE_URL) to use PostgreSQL; with neither set, a local SQLite file under
+# instance/ is used, so the app runs with no setup and keeps data across restarts.
 from models import db
-if USE_DATABASE:
-    app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv('SQLALCHEMY_DATABASE_URI')
-    app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-    db.init_app(app)
-    migrate.init_app(app, db)
 
+def _database_uri() -> str:
+    uri = os.environ.get('SQLALCHEMY_DATABASE_URI') or os.environ.get('DATABASE_URL')
+    if uri:
+        # SQLAlchemy no longer accepts the legacy "postgres://" scheme
+        return uri.replace('postgres://', 'postgresql://', 1) if uri.startswith('postgres://') else uri
+    os.makedirs(app.instance_path, exist_ok=True)
+    return 'sqlite:///' + os.path.join(app.instance_path, 'sspec.db')
+
+app.config['SQLALCHEMY_DATABASE_URI'] = _database_uri()
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {'pool_pre_ping': True}
+DATABASE_KIND = app.config['SQLALCHEMY_DATABASE_URI'].split(':', 1)[0].split('+', 1)[0]
+
+db.init_app(app)
+migrate.init_app(app, db)
+
+def init_database():
+    """
+    A brand-new database gets its tables from the models and is marked as
+    being at the latest migration. An existing one is left alone: schema
+    changes to it go through `flask db upgrade`.
+    """
     with app.app_context():
-        try:
-            with db.engine.connect() as conn:
-                try:
-                    conn.execute(text("SELECT system_data FROM ssol LIMIT 1"))
-                except Exception:
-                    logger.warning("[tan]Column 'system_data' missing. Adding...[/tan]")
-                    conn.execute(text("ALTER TABLE ssol ADD COLUMN system_data TEXT"))
-                    conn.commit()
-                    logger.info("[success]Column 'system_data' added[/success]")
-        except Exception as e:
-            logger.debug(f"[sky]DB fresh or missing table, skipping auto-migration: {e}[/sky]")
+        inspector = inspect(db.engine)
+        if not inspector.has_table('ssol'):
+            db.create_all()
+            try:
+                stamp()
+            except Exception as e:
+                logger.warning(f"Created tables but could not stamp the migration version: {e}")
+            logger.info("[success]Database initialized.[/success]")
+            return
+        missing = {'phase', 'position', 'diagnostics', 'governance_log', 'is_holographic', 'evidence'} - \
+                  {c['name'] for c in inspector.get_columns('cos')}
+        if missing:
+            logger.warning(f"[warning]Database is missing columns {sorted(missing)}. Run: flask db upgrade[/warning]")
+
+if not _env_flag('SSPEC_SKIP_DB_INIT'):
+    init_database()
+
+# ----------------------
+# Same-origin guard for state-changing requests
+# ----------------------
+# Browsers attach an Origin header to cross-site POST/PUT/DELETE requests.
+# Rejecting a mismatched one stops other websites from driving this app with a
+# visitor's session. Requests with no Origin (curl, server-side tools) pass.
+@app.before_request
+def reject_cross_site_writes():
+    if request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
+        origin = request.headers.get('Origin')
+        if origin and origin != 'null':
+            allowed = {request.host}
+            allowed.update(h.strip() for h in os.environ.get('SSPEC_ALLOWED_ORIGINS', '').split(',') if h.strip())
+            if urlparse(origin).netloc not in allowed:
+                return jsonify(success=False, error="Cross-site request refused"), 403
+
+@app.after_request
+def security_headers(response):
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
+    response.headers.setdefault('Referrer-Policy', 'same-origin')
+    return response
 
 # ----------------------
 # Template filters / context processors
@@ -108,15 +172,19 @@ def get_badge_class_from_status(status):
         'Rejected': 'bg-danger'
     }.get(status, 'bg-secondary')
 
-import subprocess
-
 def get_git_hash():
-    try:
-        # Get the short git commit hash
-        commit_hash = subprocess.check_output(['git', 'rev-parse', '--short', 'HEAD']).decode('ascii').strip()
-        return f"v2026.05 [{commit_hash}]"
-    except Exception:
-        return "v2026.05 [dev]"
+    # SSPEC_BUILD is for deployments, where there is no .git directory
+    build = os.environ.get('SSPEC_BUILD')
+    if not build:
+        try:
+            build = subprocess.check_output(
+                ['git', 'rev-parse', '--short', 'HEAD'], stderr=subprocess.DEVNULL, cwd=app.root_path
+            ).decode('ascii').strip()
+        except Exception:
+            build = "dev"
+    return f"v2026.05 [{build}]"
+
+SYSTEM_VERSION = get_git_hash()  # resolved once, not on every page render
 
 from ce_nodes import NODES
 @app.context_processor
@@ -125,7 +193,7 @@ def inject_globals():
     return dict(
         nodes=NODES, 
         system_nodes=SYSTEM_NODES,
-        system_version=get_git_hash()
+        system_version=SYSTEM_VERSION
     )
 
 # ----------------------
@@ -194,7 +262,7 @@ def print_startup_banner():
     sys_info = Table.grid(padding=1)
     sys_info.add_row("[tan]Runtime:[/tan]", f"[white]Python {sys.version.split()[0]}[/white]")
     sys_info.add_row("[tan]Framework:[/tan]", "[white]Flask[/white]")
-    sys_info.add_row("[tan]Storage:[/tan]", f"[sky]{'Postgres/SQLite' if USE_DATABASE else 'In-Memory'}[/sky]")
+    sys_info.add_row("[tan]Storage:[/tan]", f"[sky]{'PostgreSQL' if DATABASE_KIND == 'postgresql' else DATABASE_KIND.capitalize()}[/sky]")
     sys_info.add_row("[tan]Status:[/tan]", "[mint]ONLINE[/mint]")
 
     panel = Panel(
@@ -216,5 +284,6 @@ if __name__ == '__main__':
         print_startup_banner()
     except Exception:
         print("SSPEC Horizon - Starting...")
-    # Run Flask app normally: CTRL+C message will appear
-    app.run(debug=True, port=5000)
+    # Local development server only. In production the app is served by a WSGI
+    # server instead. The debugger is off unless FLASK_DEBUG=1.
+    app.run(debug=DEBUG_MODE, port=int(os.environ.get('PORT', 5000)))

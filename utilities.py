@@ -12,14 +12,15 @@ from dateutil.relativedelta import relativedelta
 
 # --- EXTERNAL SERVICES ---
 # We rely on ai_service for the raw LLM/Image calls to keep this file clean.
-from ai_service import generate_chat_response, get_grounded_data, generate_image as service_generate_image
+from ai_service import (generate_chat_response, generate_json, parse_json_response,
+                        get_grounded_data, generate_image as service_generate_image)
+from sanitize import sanitize_html, js_string
 
 # --- CONFIGURATION ---
 from ce_nodes import NODES, get_valid_node_types
 from system_nodes import SYSTEM_NODES, get_valid_system_types
 
-# --- LOGGING ---
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+_CE_ID_RE = re.compile(r'^[A-Za-z0-9_\-]{1,64}$')
 
 # ==============================================================================
 # SECTION 1: VISUAL SYSTEM (Colors & Phases)
@@ -188,17 +189,22 @@ def replace_ce_tags_with_pills(content: str, phase_index: Optional[int] = None) 
     if not content: return ""
     soup = BeautifulSoup(str(content), 'html.parser')
     for tag in soup.find_all('ce'):
-        ce_type = tag.get('type', 'Default')
+        # Both values end up inside an onclick handler, so they are restricted
+        # to plain tokens and passed as escaped JS string literals.
+        ce_type = re.sub(r'[^A-Za-z0-9 _\-]', '', str(tag.get('type', 'Default')))[:50] or 'Default'
+        ce_id = str(tag.get('id', ''))
+        if not _CE_ID_RE.match(ce_id):
+            ce_id = ''
         ce_text = tag.get_text()
         colors = get_ce_pill_color(ce_type, phase_index)
         icon_cls = NODES.get(ce_type, NODES['Default']).get('icon', 'fa-cube')
         
         new_tag = soup.new_tag('span', attrs={
             'class': 'ce-capsule ce-capsule-hover ce-capsule-interactive cursor-pointer',
-            'data-ce-id': tag.get('id', ''),
+            'data-ce-id': ce_id,
             'data-ce-type': ce_type,
             'style': f"--node-color: {colors['background']}; --node-icon-color: {colors['icon_color']};",
-            'onclick': f"highlightExplorerNode('{tag.get('id', '')}', '{ce_type}')"
+            'onclick': f"highlightExplorerNode({js_string(ce_id)}, {js_string(ce_type)})"
         })
         icon = soup.new_tag('i', attrs={'class': icon_cls})
         new_tag.append(icon)
@@ -215,7 +221,7 @@ def replace_sys_tags_with_highlights(content: str, phase_index: Optional[int] = 
     if not content: return ""
     soup = BeautifulSoup(str(content), 'html.parser')
     for tag in soup.find_all('sys'):
-        sys_type = tag.get('type', 'CUSTOM').upper()
+        sys_type = re.sub(r'[^A-Z0-9_]', '', str(tag.get('type', 'CUSTOM')).upper())[:40] or 'CUSTOM'
         
         # --- DYNAMIC INJECTION ---
         if system_data and sys_type in system_data and system_data[sys_type]:
@@ -232,7 +238,7 @@ def replace_sys_tags_with_highlights(content: str, phase_index: Optional[int] = 
             'data-type': sys_type,
             'title': f"{config.get('label', sys_type)}: {sys_text}",
             'style': f"--sys-color: {colors['background']}; --sys-border: {colors['border']};",
-            'onclick': f"openSystemEditor('', '{sys_type}', '{sys_text.replace(chr(39), chr(92)+chr(39))}')"
+            'onclick': f"openSystemEditor('', {js_string(sys_type)}, {js_string(sys_text)})"
         })
         
         icon_span = soup.new_tag('span', attrs={'class': 'sys-highlight-icon'})
@@ -284,7 +290,9 @@ def format_ssol_text(content: str, phase_index: Optional[int] = None, system_dat
     The master formatter used by routes.py.
     Orchestrates both System Highlight injection and CE Pill rendering.
     """
-    step_one = replace_sys_tags_with_highlights(content, phase_index, system_data)
+    # Charter text comes from the model (and from user-edited physics), so it
+    # is reduced to the allowlist before our own trusted markup is added.
+    step_one = replace_sys_tags_with_highlights(sanitize_html(content), phase_index, system_data)
     final_output = replace_ce_tags_with_pills(step_one, phase_index)
     return final_output
 
@@ -302,21 +310,9 @@ async def generate_goal(user_input: str) -> List[Dict]:
     Strict JSON. No Markdown.
     """
     try:
-        resp = await generate_chat_response(
-            [{"role": "user", "content": prompt}], 
-            "user", "goal gen", 
-            generation_config={"response_mime_type": "application/json"}
-        )
-        start_idx = min([i for i in [resp.find('['), resp.find('{')] if i >= 0], default=-1)
-        end_idx = max(resp.rfind(']'), resp.rfind('}'))
-        
-        if start_idx != -1 and end_idx != -1 and end_idx >= start_idx:
-            cleaned = resp[start_idx:end_idx+1]
-        else:
-            cleaned = re.sub(r"```(?:json)?|```", "", resp).strip().strip('` \n')
-            
-        data = json.loads(cleaned)
+        data = await generate_json(prompt, "goal gen")
         goals = data if isinstance(data, list) else data.get('goals', [])
+        goals = [g for g in goals if isinstance(g, dict)]
         return assign_goal_colors(goals)
     except Exception as e:
         current_app.logger.error(f"Goal Gen Error: {e}")
@@ -336,7 +332,7 @@ async def generate_outcome_data(ssol_title, ssol_description, domain, forced_con
         constraint_block.append("The user has explicitly defined the following constraints. You MUST adhere to them:")
         
         for key, value in forced_constraints.items():
-            if not value: continue
+            if not value or key.startswith('_') or key == 'domain_icon': continue
             
             # Look for specific Prompt Injection logic
             node_config = SYSTEM_NODES.get(key, {})
@@ -346,7 +342,7 @@ async def generate_outcome_data(ssol_title, ssol_description, domain, forced_con
                 try:
                     formatted_instruction = injection_template.format(value=value)
                     constraint_block.append(f"- {formatted_instruction}")
-                except:
+                except (KeyError, IndexError, ValueError):
                     constraint_block.append(f"- {key}: {value}")
             else:
                 constraint_block.append(f"- {key}: {value}")
@@ -377,21 +373,15 @@ async def generate_outcome_data(ssol_title, ssol_description, domain, forced_con
     """
     
     try:
-        resp = await generate_chat_response(
-            [{"role": "user", "content": prompt}], 
-            "user", "speculate engine", 
-            temperature=0.35 # Lower temperature for logic
-        )
-        clean = re.sub(r"```(?:json)?|```", "", resp).strip()
-        return json.loads(clean)
+        data = await generate_json(prompt, "speculate engine", temperature=0.35)  # lower temperature for logic
+        if not isinstance(data, dict) or not isinstance(data.get('phases'), dict):
+            raise ValueError("Roadmap came back without a 'phases' object.")
+        return data
     except Exception as e:
-        current_app.logger.error(f"Speculate Error: {e}")
-        # Fallback Structure to prevent crash
-        return {
-            "ssolsummary": "<p>Signal interference. Raw input data preserved.</p>",
-            "phases": {"Discovery": ["Analyze input failure."], "Action": ["Manual override required."]},
-            "system_params": forced_constraints or {}
-        }
+        # No placeholder roadmap: a failed generation is reported to the user
+        # rather than saved as if it were a real plan.
+        current_app.logger.error(f"Speculate Error: {e}", exc_info=True)
+        raise
 
 async def generate_ai_data(node_type, cos_content, ssol_goal, agent_mode='context'):
     """Used by the CE Modal to populate the sidebar insights."""
@@ -415,9 +405,15 @@ async def generate_ai_data(node_type, cos_content, ssol_goal, agent_mode='contex
     Return ONLY a JSON object with the key 'coaching_message' containing the HTML string.
     """
     try:
-        resp = await generate_chat_response([{"role": "user", "content": prompt}], "user", "insight", generation_config={"response_mime_type": "application/json"})
-        return json.loads(resp.replace("```json", "").replace("```", "").strip())
-    except: return {}
+        data = await generate_json(prompt, "insight")
+        if not isinstance(data, dict):
+            return {}
+        if 'coaching_message' in data:
+            data['coaching_message'] = sanitize_html(data['coaching_message'])
+        return data
+    except Exception as e:
+        current_app.logger.warning(f"Coaching message unavailable: {e}")
+        return {}
 
 async def generate_accountable_suggestions(cos_content: str, ssol_description: str) -> List[str]:
     """Generates a list of suggested accountable parties/roles for a specific COS."""
@@ -431,14 +427,9 @@ async def generate_accountable_suggestions(cos_content: str, ssol_description: s
     
     Return ONLY a JSON array of strings: [ "Role 1", "Role 2", ... ]
     """
-    try:
-        resp = await generate_chat_response([{"role": "user", "content": prompt}], "user", "accountable_suggestions", generation_config={"response_mime_type": "application/json"})
-        cleaned = re.sub(r"```(?:json)?|```", "", resp).strip()
-        data = json.loads(cleaned)
-        if isinstance(data, list): return data
-        return data.get('suggestions', [])
-    except Exception as e:
-        return ["Error generating suggestions"]
+    data = await generate_json(prompt, "accountable_suggestions")
+    items = data if isinstance(data, list) else data.get('suggestions', [])
+    return [str(x) for x in items if x]
 
 # ==============================================================================
 # SECTION 4: LEGACY & HELPERS
@@ -460,13 +451,19 @@ def calculate_smart_horizon(label: str) -> str:
 async def analyze_user_input(text: str) -> List[str]:
     """Extracts keywords from input."""
     try:
-        resp = await generate_chat_response([{"role": "user", "content": f'Extract 3 keywords from "{text}". JSON {{ "keywords": [] }}'}], "user", "keywords", generation_config={"response_mime_type": "application/json"})
-        return json.loads(resp).get('keywords', [])
-    except: return []
+        data = await generate_json(f'Extract 3 keywords from "{text}". JSON {{ "keywords": [] }}', "keywords")
+        return data.get('keywords', []) if isinstance(data, dict) else []
+    except Exception as e:
+        current_app.logger.warning(f"Keyword extraction failed: {e}")
+        return []
 
 async def is_input_compliant(text: str) -> dict:
     """Safety check."""
     try:
-        resp = await generate_chat_response([{"role": "user", "content": f'Compliance check: "{text}". JSON {{ "compliant": bool, "reason": str }}'}], "user", "compliance", generation_config={"response_mime_type": "application/json"})
-        return json.loads(resp)
-    except: return {"compliant": False, "reason": "Error"}
+        data = await generate_json(f'Compliance check: "{text}". JSON {{ "compliant": bool, "reason": str }}', "compliance")
+        if not isinstance(data, dict) or 'compliant' not in data:
+            raise ValueError("unexpected shape")
+        return data
+    except Exception as e:
+        current_app.logger.warning(f"Compliance check failed: {e}")
+        return {"compliant": False, "reason": "The compliance check could not be completed.", "check_failed": True}

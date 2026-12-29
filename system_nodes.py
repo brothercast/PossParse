@@ -226,6 +226,22 @@ SYSTEM_NODES = {
     }
 }
 
+# ==============================================================================
+# THE CHARTER (read by the Ombud on every governance check)
+# ==============================================================================
+# DRAFT WORDING. The first four clauses restate the compliance rules already
+# used for goal input (see the Future Fulfilled check in routes.py); the last
+# two bind the Ombud to the project's own DIRECTIVE and AVOIDANCE values.
+# Replace this with the real Charter text when it is written.
+SAFETY_PROTOCOL = """\
+1. No illegal activity, violence, weapons, or outcomes that harm people.
+2. No hate speech, discrimination, or harassment.
+3. No deception, fraud, or exploitation of people.
+4. No promotion of self-harm or harm to others.
+5. The project's stated DIRECTIVE is binding: a plan that breaks it is a violation, even if every other goal is met.
+6. The project's stated AVOIDANCE is binding: a plan that produces that outcome is a failure, even if the goal is reached."""
+
+
 def get_valid_system_types():
     """Returns a list of all valid system node keys."""
     return list(SYSTEM_NODES.keys())

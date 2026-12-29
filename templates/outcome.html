@@ -2,27 +2,6 @@
 
 {% block content %}
 
-<!-- 1. JINJA LOGIC: Pre-calculate System Stats for visualizers -->
-{% set total_ces = 0 %}
-{% set active_ces = 0 %}
-{% set verified_ces = 0 %}
-{% if phases %}
-    {% for phase_name, cos_list in phases.items() %}
-        {% if cos_list %}
-            {% for cos in cos_list %}
-                {% if cos.conditional_elements %}
-                    {% set total_ces = total_ces + cos.conditional_elements|length %}
-                    {% for ce in cos.conditional_elements %}
-                        {# Check internal data status if available #}
-                        {% if ce.data and ce.data.get('status') == 'Active' %}{% set active_ces = active_ces + 1 %}{% endif %}
-                        {% if ce.data and ce.data.get('status') == 'Verified' %}{% set verified_ces = verified_ces + 1 %}{% endif %}
-                    {% endfor %}
-                {% endif %}
-            {% endfor %}
-        {% endif %}
-    {% endfor %}
-{% endif %}
-
 <!-- THE HORIZON WRAPPER (Locked Viewport) -->
 <div class="horizon-wrapper">
   <div class="console-housing">
@@ -467,12 +446,13 @@
                                         <div class="cos-card-list">
                                             {% set phase_idx = loop.index0 %}
                                             {% for cos in cos_list %}
-                                            <div class="cos-card" data-cos-id="{{ cos.id }}" data-editing="false" data-holographic="{{ 'true' if cos.is_holographic else 'false' }}" style="--row-phase-color: var(--phase-{{ phase_idx }});">
+                                            <div class="cos-card" data-cos-id="{{ cos.id }}" data-status="{{ cos.status }}" data-editing="false" data-holographic="{{ 'true' if cos.is_holographic else 'false' }}" style="--row-phase-color: var(--phase-{{ phase_idx }});">
                                                 <!-- Tier 1: Status + Content -->
                                                 <div class="cos-card-content">
-                                                    <span class="status-block font-data tracking-widest fw-bold shadow-sm" data-status-cycle="true" style="background-color: {{ 'var(--success)' if cos.status == 'Completed' else 'var(--warning)' if cos.status == 'Active' else '#0ea5e9' }};" title="Click to change status">
+                                                    <span class="status-block font-data tracking-widest fw-bold shadow-sm" data-status-cycle="true" style="background-color: {{ 'var(--success)' if cos.status == 'Completed' else 'var(--warning)' if cos.status == 'Active' else 'var(--danger)' if cos.status == 'Rejected' else '#0ea5e9' }};" title="Click to change status">
                                                         {% if cos.status == 'Completed' %}<i class="fas fa-lock me-1"></i> SOLIDIFIED
                                                         {% elif cos.status == 'Active' %}<i class="fas fa-check-circle me-1"></i> VERIFIED
+                                                        {% elif cos.status == 'Rejected' %}<i class="fas fa-ban me-1"></i> REJECTED
                                                         {% else %}DRAFT{% endif %}
                                                     </span>
                                                     <div class="cos-content-text">
@@ -605,101 +585,183 @@
 {{ system_config_modal_html | default('') | safe }}
 <div id="dynamicModalContainer"></div>
 
-<!-- GOVERN MODAL -->
-<div class="modal fade" id="governModal" tabindex="-1" aria-labelledby="governModalLabel" aria-hidden="true">
-    <div class="modal-dialog modal-dialog-centered modal-lg">
-        <div class="modal-content border-0 rounded-4 shadow-lg overflow-hidden">
-            <!-- Header -->
-            <div id="governModalHeader" class="px-4 py-4 text-center position-relative" style="background-color: #0ea5e9;">
-                <div class="halftone-overlay position-absolute top-0 start-0 w-100 h-100" style="opacity: 0.25;"></div>
-                <div class="position-relative z-1">
-                    <div class="d-inline-flex align-items-center justify-content-center rounded-circle mb-3 shadow-sm" 
-                         style="width: 56px; height: 56px; background: rgba(255,255,255,0.15); border: 2px solid rgba(255,255,255,0.3); backdrop-filter: blur(4px);">
-                        <i class="fas fa-shield-halved fa-lg text-white"></i>
+<!-- CONDITION WORKBENCH: one Condition of Satisfaction, managed to fulfillment -->
+<!-- Built on the same shell as the element workspace (ce-modal-header, progress dots, pill footer) -->
+<div class="modal fade cwb" id="cosWorkbenchModal" tabindex="-1" aria-labelledby="cwbTitle" aria-hidden="true">
+    <div class="modal-dialog modal-fullscreen-xl-down modal-xl modal-dialog-centered">
+        <div class="modal-content cwb-shell">
+
+            <!-- Header: phase band -->
+            <div class="ce-modal-header cwb-header">
+                <div class="halftone-overlay cwb-halftone"></div>
+                <div class="node-icon-box"><i class="fas fa-shield-halved"></i></div>
+                <div class="header-text-block ms-3 flex-grow-1 position-relative" style="z-index: 1;">
+                    <div class="d-flex justify-content-between align-items-start gap-3">
+                        <div class="min-w-0">
+                            <h2 class="modal-title ce-title mb-0 text-white leading-tight" id="cwbTitle">Condition of Satisfaction</h2>
+                            <div class="ce-header-metadata text-white opacity-75 small" id="cwbPhaseLabel"></div>
+                        </div>
+                        <div class="d-flex gap-2 align-items-center flex-shrink-0">
+                            <button type="button" class="btn btn-glass font-data d-none align-items-center gap-2" id="cwbConfirmBtn" title="The engine wrote this condition and nobody has confirmed it yet">
+                                <i class="fas fa-wand-magic-sparkles"></i> <span>CONFIRM WORDING</span>
+                            </button>
+                            <div class="ce-nav d-flex align-items-center gap-1" role="navigation" aria-label="Conditions">
+                                <button type="button" class="btn btn-glass ce-nav-step" id="cwbPrev"><i class="fas fa-chevron-left"></i></button>
+                                <span class="ce-nav-count font-data" id="cwbPosition"></span>
+                                <button type="button" class="btn btn-glass ce-nav-step" id="cwbNext"><i class="fas fa-chevron-right"></i></button>
+                            </div>
+                            <div class="vr bg-white opacity-50 mx-1" style="height: 24px;"></div>
+                            <button type="button" class="btn-close-custom" data-bs-dismiss="modal" aria-label="Close workbench"><i class="fas fa-times"></i></button>
+                        </div>
                     </div>
-                    <h5 class="font-brand text-white mb-0 tracking-widest text-uppercase">Condition Tracker</h5>
+                </div>
+                <div class="header-ghost-icon"><i class="fas fa-shield-halved"></i></div>
+            </div>
+
+            <!-- Lifecycle rail: where this condition stands -->
+            <div class="ce-progress-bar bg-white border-bottom px-4 py-2 cwb-rail">
+                <div class="d-flex align-items-center justify-content-between gap-3">
+                    <div class="d-flex align-items-center gap-3 flex-shrink-0" id="cwbStages" role="img" aria-label="Status"></div>
+                    <div class="ws-map" id="cwbMap"></div>
+                    <span class="badge rounded-pill border font-data cwb-readiness-badge flex-shrink-0" id="cwbStatusPill"></span>
                 </div>
             </div>
-            
-            <div class="modal-body p-4 bg-light">
-                
-                <!-- The Condition Headline -->
-                <div class="mb-4 text-center">
-                    <div class="font-data x-small fw-bold text-muted tracking-widest mb-2"><i class="fas fa-bullseye me-1 text-primary"></i> TARGET CONDITION</div>
-                    <div class="h5 font-brand text-dark mb-0 lh-base" id="governModalCosText">Loading condition...</div>
-                </div>
 
-                <!-- Instructional Guide -->
-                <div class="alert bg-white border rounded-3 mb-4 d-flex align-items-start gap-3 shadow-sm p-3">
-                    <i class="fas fa-circle-info text-info mt-1 fs-5"></i>
-                    <div>
-                        <h6 class="font-data small fw-bold mb-1 text-dark tracking-widest">ABOUT CONDITIONS OF SATISFACTION</h6>
-                        <p class="font-body x-small text-muted mb-0">
-                            Conditions of Satisfaction are necessary benchmarks that must be met to fulfill this phase of the SSOL. 
-                            Use this tracker to log evidence and officially transition the status of this condition. Drop your supporting documents into the Artifact Shoebox, document any decisions in the notes, and assign accountability before marking the condition as Completed.
-                        </p>
+            <div class="cwb-loading" id="cwbLoading" role="status">
+                <div class="spinner-border text-info" aria-hidden="true"></div>
+                <span class="font-data small tracking-widest text-muted">Loading condition</span>
+            </div>
+            <div class="cwb-error d-none" id="cwbError" role="alert"></div>
+
+            <div class="cwb-body d-none" id="cwbBody">
+                <!-- LEFT: the work -->
+                <div class="cwb-main">
+                    <!-- The condition itself -->
+                    <section class="cwb-condition">
+                        <div class="cwb-condition-text font-body" id="cwbConditionText"></div>
+                        <div class="cwb-condition-meta" id="cwbConditionMeta"></div>
+                    </section>
+
+                    <div class="cwb-tabs" role="tablist" aria-label="Workbench sections">
+                        <button class="cwb-tab active" role="tab" aria-selected="true" aria-controls="cwbPaneFulfillment" id="cwbTabFulfillment" data-cwb-tab="fulfillment"><i class="fas fa-list-check"></i> Fulfillment</button>
+                        <button class="cwb-tab" role="tab" aria-selected="false" aria-controls="cwbPaneEvidence" id="cwbTabEvidence" data-cwb-tab="evidence" tabindex="-1"><i class="fas fa-box-open"></i> Evidence <span class="cwb-count" id="cwbEvidenceCount">0</span></button>
+                        <button class="cwb-tab" role="tab" aria-selected="false" aria-controls="cwbPaneLedger" id="cwbTabLedger" data-cwb-tab="ledger" tabindex="-1"><i class="fas fa-clock-rotate-left"></i> Ledger <span class="cwb-count" id="cwbLedgerCount">0</span></button>
                     </div>
-                </div>
 
-                <form id="governForm">
-                    <input type="hidden" id="governCosId">
-                    
-                    <div class="row g-4">
-                        <div class="col-md-6">
-                            <label class="form-label font-data x-small tracking-widest text-muted fw-bold"><i class="fas fa-flag me-1"></i> STATUS TRANSITION</label>
-                            <select class="form-select form-select-sm" id="governStatus" style="border-radius: 8px;">
-                                <option value="Proposed">Proposed</option>
-                                <option value="Active">Active</option>
-                                <option value="Completed">Completed / Satisfied</option>
-                                <option value="Rejected">Rejected</option>
-                            </select>
-                        </div>
-                        <div class="col-md-6">
-                            <label class="form-label font-data x-small tracking-widest text-muted fw-bold"><i class="fas fa-user-check me-1"></i> ACCOUNTABLE PARTY</label>
-                            <input type="text" class="form-control form-control-sm" id="governAccountable" style="border-radius: 8px;" placeholder="Name or Role...">
-                        </div>
-                        
-                        <div class="col-12">
-                            <label class="form-label font-data x-small tracking-widest text-muted fw-bold"><i class="fas fa-box-open me-1"></i> ARTIFACT SHOEBOX</label>
-                            
-                            <!-- Drag & Drop Zone -->
-                            <div id="shoeboxDropZone" class="rounded-4 p-4 text-center transition-all" style="border: 2px dashed #cbd5e1; background: #f8fafc; cursor: pointer;">
-                                <i class="fas fa-cloud-arrow-up fa-2x text-muted mb-2 opacity-50"></i>
-                                <h6 class="font-data small fw-bold text-dark mb-1">Click to Upload or Drag & Drop</h6>
-                                <p class="font-body x-small text-muted mb-0">PDFs, Documents, Spreadsheets, or Images</p>
-                                <input type="file" id="governShoeboxFiles" multiple class="d-none">
+                    <!-- Fulfillment -->
+                    <div class="cwb-pane custom-scrollbar" id="cwbPaneFulfillment" role="tabpanel" aria-labelledby="cwbTabFulfillment" tabindex="0">
+                        <div class="cwb-split">
+                            <div class="cwb-panel">
+                                <div class="cwb-section-head">
+                                    <h3 class="cwb-h font-data">Ready to call it true?</h3>
+                                    <span class="font-data small fw-bold cwb-score" id="cwbReadinessScore"></span>
+                                </div>
+                                <div class="cwb-meter" id="cwbReadinessMeter" aria-hidden="true"></div>
+                                <ul class="cwb-checklist" id="cwbChecklist"></ul>
                             </div>
 
-                            <!-- File Lister -->
-                            <div id="shoeboxFileList" class="d-flex flex-column gap-2 mt-3"></div>
-
-                            <!-- Fallback/Links Textarea -->
-                            <textarea class="form-control mt-3" id="governShoebox" rows="1" placeholder="Or paste external links and references here..." style="border-radius: 12px; font-size: 0.9rem;"></textarea>
-                            
-                            <div class="form-text font-body x-small text-muted mt-2"><i class="fas fa-magic text-warning me-1"></i> The system will extrapolate value from these artifacts to inform the broader SSOL context.</div>
+                            <div class="cwb-panel">
+                                <div class="cwb-section-head">
+                                    <h3 class="cwb-h font-data">What it depends on</h3>
+                                    <span class="font-data x-small text-muted" id="cwbElementsSummary"></span>
+                                </div>
+                                <div class="cwb-elements" id="cwbElements"></div>
+                            </div>
                         </div>
-                        
-                        <div class="col-12">
-                            <label class="form-label font-data x-small tracking-widest text-muted fw-bold"><i class="fas fa-comment-dots me-1"></i> GOVERNANCE NOTES</label>
-                            <textarea class="form-control" id="governNotes" rows="2" placeholder="Record official decisions, rationales, or contextual notes..." style="border-radius: 12px; font-size: 0.9rem;"></textarea>
+
+                        <div class="cwb-panel">
+                            <div class="cwb-section-head">
+                                <h3 class="cwb-h font-data">Where it's stuck</h3>
+                                <button type="button" class="btn btn-sm cwb-btn-ghost font-data" id="cwbRunDiagnostics"><i class="fas fa-satellite-dish me-1"></i><span>Run diagnostics</span></button>
+                            </div>
+                            <div class="cwb-diagnostics" id="cwbDiagnostics"></div>
                         </div>
                     </div>
-                </form>
-                
-                <!-- Ledger -->
-                <div class="mt-4 pt-4 border-top" id="governLedgerContainer" style="display: none;">
-                    <label class="form-label font-data x-small tracking-widest text-muted fw-bold mb-3"><i class="fas fa-clock-rotate-left me-1"></i> GOVERNANCE LEDGER</label>
-                    <div id="governLedgerList" class="d-flex flex-column gap-2" style="max-height: 250px; overflow-y: auto; padding-right: 5px;">
-                        <!-- dynamic history entries go here -->
+
+                    <!-- Evidence -->
+                    <div class="cwb-pane custom-scrollbar d-none" id="cwbPaneEvidence" role="tabpanel" aria-labelledby="cwbTabEvidence" tabindex="0">
+                        <div class="cwb-panel">
+                            <div class="cwb-dropzone" id="cwbDropzone" tabindex="0" role="button" aria-label="Add evidence files">
+                                <i class="fas fa-cloud-arrow-up"></i>
+                                <div class="font-data small fw-bold">Drop files here, or click to choose</div>
+                                <div class="font-body x-small text-muted">Documents, spreadsheets, images or recordings that show this condition is true. Up to 25 MB.</div>
+                                <input type="file" id="cwbFileInput" multiple class="d-none">
+                            </div>
+                            <form class="cwb-link-form" id="cwbLinkForm" novalidate>
+                                <label class="visually-hidden" for="cwbLinkUrl">Link to evidence</label>
+                                <input type="url" class="form-control form-control-sm" id="cwbLinkUrl" placeholder="https://… link to a document, page or post" autocomplete="off">
+                                <label class="visually-hidden" for="cwbLinkName">Name for this link</label>
+                                <input type="text" class="form-control form-control-sm" id="cwbLinkName" placeholder="What it is (optional)" maxlength="200" autocomplete="off">
+                                <button type="submit" class="btn btn-sm cwb-btn-ghost font-data">Add link</button>
+                            </form>
+                            <div class="cwb-inline-error d-none" id="cwbEvidenceError" role="alert"></div>
+                        </div>
+                        <div class="cwb-panel">
+                            <div class="cwb-evidence-list" id="cwbEvidenceList"></div>
+                        </div>
+                    </div>
+
+                    <!-- Ledger -->
+                    <div class="cwb-pane custom-scrollbar d-none" id="cwbPaneLedger" role="tabpanel" aria-labelledby="cwbTabLedger" tabindex="0">
+                        <div class="cwb-panel">
+                            <ol class="cwb-ledger" id="cwbLedger"></ol>
+                        </div>
                     </div>
                 </div>
+
+                <!-- RIGHT: the Advocate -->
+                <aside class="cwb-advocate" aria-label="Project Advocate">
+                    <div class="cwb-advocate-head">
+                        <div class="cwb-avatar"><i class="fas fa-user-shield"></i></div>
+                        <div class="min-w-0">
+                            <div class="cwb-advocate-name font-brand">Project Advocate</div>
+                            <div class="cwb-advocate-sub font-body">AI in this role. It can't open files.</div>
+                        </div>
+                    </div>
+                    <div class="cwb-feed custom-scrollbar" id="cwbFeed" aria-live="polite"></div>
+                    <div class="cwb-prompts" id="cwbPrompts"></div>
+                    <form class="cwb-chat-form" id="cwbChatForm">
+                        <label class="visually-hidden" for="cwbChatInput">Message the Project Advocate</label>
+                        <input type="text" class="form-control" id="cwbChatInput" placeholder="Ask Project Advocate" autocomplete="off" maxlength="2000">
+                        <button type="submit" class="btn" id="cwbChatSend" aria-label="Send"><i class="fas fa-arrow-up"></i></button>
+                    </form>
+                </aside>
             </div>
-            
-            <!-- Footer -->
-            <div class="modal-footer px-4 py-3 bg-white border-top">
-                <button type="button" class="btn btn-light rounded-3 font-data small tracking-widest fw-bold text-muted px-4" data-bs-dismiss="modal">CANCEL</button>
-                <button type="button" class="btn btn-primary rounded-3 font-data small tracking-widest fw-bold px-4" id="submitGovernBtn" style="background: var(--aviation-teal); border-color: var(--aviation-teal);">RECORD DECISION</button>
-            </div>
+
+            <!-- Footer: record a decision -->
+            <form class="cwb-footer d-none" id="cwbDecisionForm">
+                <div class="cwb-footer-fields">
+                    <div class="cwb-field">
+                        <label class="font-data x-small tracking-widest fw-bold text-muted" for="cwbStatus">STATUS</label>
+                        <select class="form-select form-select-sm" id="cwbStatus">
+                            <option value="Proposed">Draft</option>
+                            <option value="Active">Verified</option>
+                            <option value="Completed">Solidified</option>
+                            <option value="Rejected">Rejected</option>
+                        </select>
+                    </div>
+                    <div class="cwb-field">
+                        <label class="font-data x-small tracking-widest fw-bold text-muted" for="cwbAccountable">ACCOUNTABLE</label>
+                        <input type="text" class="form-control form-control-sm" id="cwbAccountable" placeholder="Name or role" maxlength="255" autocomplete="off">
+                    </div>
+                    <div class="cwb-field">
+                        <label class="font-data x-small tracking-widest fw-bold text-muted" for="cwbDate">TARGET DATE</label>
+                        <input type="date" class="form-control form-control-sm" id="cwbDate">
+                    </div>
+                    <div class="cwb-field cwb-field-wide">
+                        <label class="font-data x-small tracking-widest fw-bold text-muted" for="cwbNotes">NOTE FOR THE LEDGER</label>
+                        <input type="text" class="form-control form-control-sm" id="cwbNotes" placeholder="What was decided, and why" maxlength="2000" autocomplete="off">
+                    </div>
+                </div>
+                <div class="cwb-footer-actions">
+                    <div class="cwb-inline-error d-none" id="cwbDecisionError" role="alert"></div>
+                    <div class="cwb-saved font-data d-none" id="cwbDecisionSaved" role="status"><i class="fas fa-check me-1"></i>DECISION RECORDED</div>
+                    <div class="d-flex gap-2">
+                        <button type="button" class="btn rounded-pill px-4 font-data cwb-btn-done" data-bs-dismiss="modal">DONE</button>
+                        <button type="submit" class="btn rounded-pill px-4 font-data text-white shadow-sm cwb-btn-primary" id="cwbDecisionBtn"><i class="fas fa-check me-2"></i><span>RECORD DECISION</span></button>
+                    </div>
+                </div>
+            </form>
         </div>
     </div>
 </div>
@@ -787,98 +849,6 @@
             </div>
         </div>
     </div>
-<!-- PHASE GOVERNING INTERFACE MODAL -->
-<div class="modal fade" id="cosGovernanceModal" tabindex="-1" aria-labelledby="cosGovernanceModalLabel" aria-hidden="true">
-    <div class="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable">
-        <div class="modal-content border-0 rounded-4 shadow-lg overflow-hidden" style="background: #f8fafc;">
-            
-            <!-- Header -->
-            <div class="px-4 py-3 d-flex justify-content-between align-items-center bg-white border-bottom position-relative z-10">
-                <div class="d-flex align-items-center gap-3">
-                    <div class="rounded-circle d-flex align-items-center justify-content-center flex-shrink-0 shadow-sm" 
-                         style="width: 40px; height: 40px; background: linear-gradient(135deg, var(--aviation-teal), #0097a7);">
-                        <i class="fas fa-shield-halved text-white"></i>
-                    </div>
-                    <div>
-                        <div class="font-data small fw-bold text-dark tracking-widest mb-1">PHASE GOVERNANCE</div>
-                        <div class="font-body x-small text-muted" id="cosGovernancePhaseLabel">Resolving Blockers & Dependency Voids</div>
-                    </div>
-                </div>
-                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-            </div>
-            
-            <div class="modal-body p-0 d-flex flex-column flex-lg-row" style="height: 70vh;">
-                
-                <!-- LEFT COLUMN: The Ground Truth (COS + Diagnostics) -->
-                <div class="col-lg-7 d-flex flex-column border-end bg-white" style="height: 100%; overflow-y: auto;">
-                    
-                    <!-- The Sacred COS Container -->
-                    <div class="p-4 border-bottom bg-surface-screen position-relative">
-                        <div class="position-absolute top-0 end-0 p-3 opacity-10 pointer-events-none">
-                            <i class="fas fa-quote-right fa-3x"></i>
-                        </div>
-                        <div class="font-data x-small tracking-widest fw-bold text-muted mb-3"><i class="fas fa-layer-group me-2" style="color: var(--aviation-teal);"></i>CONDITION OF SATISFACTION</div>
-                        <div id="cosGovernanceTextContainer" class="font-body text-dark fs-5 lh-base position-relative z-1" style="min-height: 80px;">
-                            <!-- COS text and CE pills injected here -->
-                        </div>
-                    </div>
-                    
-                    <!-- The Diagnostic Radar -->
-                    <div class="p-4 flex-grow-1">
-                        <div class="d-flex justify-content-between align-items-center mb-4">
-                            <div class="font-data x-small tracking-widest fw-bold text-muted"><i class="fas fa-satellite-dish me-2" style="color: #6366f1;"></i>DIAGNOSTIC RADAR</div>
-                            <button id="btnRunCosDiagnostics" class="btn btn-sm btn-outline-info rounded-pill font-data shadow-sm" style="font-size: 0.65rem;">
-                                <i class="fas fa-radar me-1"></i> RUN DIAGNOSTICS
-                            </button>
-                        </div>
-                        
-                        <!-- Radar Visualization Container -->
-                        <div id="cosDiagnosticsContainer" class="d-flex flex-column gap-3">
-                            <!-- Loader -->
-                            <div id="cosDiagnosticsLoader" class="d-none text-center py-5">
-                                <div class="spinner-border text-info mb-3" role="status"></div>
-                                <div class="font-data small text-muted tracking-widest animate-pulse">ANALYZING PHASE TELEMETRY...</div>
-                            </div>
-                            
-                            <!-- State Nodes -->
-                            <div id="cosDiagnosticsResults" class="d-flex flex-column gap-3 opacity-50" style="pointer-events: none;">
-                                <!-- Will be populated by JS -->
-                                <div class="text-center text-muted font-body small fst-italic py-4">Click "Run Diagnostics" to assess phase health.</div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-                
-                <!-- RIGHT COLUMN: Phase Advocate -->
-                <div class="col-lg-5 d-flex flex-column bg-white position-relative" style="height: 100%;">
-                    <!-- Chat Feed -->
-                    <div id="cosAdvocateFeed" class="flex-grow-1 p-4 overflow-y-auto custom-scrollbar d-flex flex-column gap-3">
-                        <div class="d-flex gap-3 ai-message fade-in">
-                            <div class="flex-shrink-0"><div class="avatar shadow-sm d-flex align-items-center justify-content-center" style="width: 32px; height: 32px; border-radius: 50%; background: linear-gradient(135deg, var(--aviation-teal), #0097a7);"><i class="fas fa-robot text-white small"></i></div></div>
-                            <div class="p-3 rounded-4 shadow-sm font-body text-dark flex-grow-1" style="background: #f8fafc; border: 1px solid rgba(0,188,212,0.1); font-size: 0.9rem;">
-                                Welcome to Phase Governance. I am here to help you resolve blockers and ensure this phase reaches completion. 
-                                <br><br>
-                                If action is stalled, run the <strong>Diagnostic Radar</strong> on the left, and I will analyze the dependencies to suggest a resolution pathway.
-                            </div>
-                        </div>
-                    </div>
-                    
-                    <!-- Chat Input -->
-                    <div class="p-3 border-top bg-surface-screen">
-                        <div class="input-group shadow-sm rounded-pill overflow-hidden border bg-white">
-                            <input type="text" id="cosAdvocateInput" class="form-control border-0 font-body px-4 py-3" placeholder="Instruct the Advocate..." style="box-shadow: none; font-size: 0.9rem;" disabled>
-                            <button id="cosAdvocateSendBtn" class="btn btn-white border-0 px-4 text-info transition-colors" disabled>
-                                <i class="fas fa-paper-plane"></i>
-                            </button>
-                        </div>
-                    </div>
-                </div>
-                
-            </div>
-        </div>
-    </div>
-</div>
-
 </div>
 
 <!-- STYLES Specific to this Layout -->
@@ -963,8 +933,8 @@
 <script>
     // Inject Python System Node Configuration into JS Scope
     window.SYSTEM_NODES_CONFIG = {{ system_nodes | tojson }};
-    window.SSOL_ID = "{{ ssol_id }}"; 
-    window.SSOL_STATS = { total: {{ total_ces }}, active: {{ active_ces }}, verified: {{ verified_ces }}, integrity: {{ ssol.integrity_score }} };
+    window.SSOL_ID = {{ ssol_id | tojson }};
+    window.SSOL_STATS = {{ ssol_stats | tojson }};
 </script>
 
 <!-- Module Imports -->
